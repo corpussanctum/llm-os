@@ -7,6 +7,7 @@ import { buildContext } from './knowledge.js';
 import { getBestModel, getAvailableModels } from './resource-monitor.js';
 import { record as recordUsage, calculateCost, PRICING } from './usage-tracker.js';
 import { estimateTokenCount } from './utils/normalize.js';
+import { loadModelSelection } from './model-settings.js';
 
 // Prompt cache — exact match dedup (in-memory, ephemeral)
 const promptCache = new Map(); // hash → { result, timestamp }
@@ -35,14 +36,36 @@ function getAvailableProviders() {
 
 export function getProviders() {
   const result = {};
+  const override = loadModelSelection();
   for (const [name, prov] of providers) {
     const cfg = getProviderConfig(name);
     result[name] = {
       available: prov.isAvailable(cfg),
-      model: cfg.model || null,
+      // The persisted default (/models, Settings → Model) is what will
+      // actually write the next app, so status reports it, not .env.
+      model: override && override.provider === name ? override.model : (cfg.model || null),
     };
   }
   return result;
+}
+
+/** The .env default: PRIMARY_PROVIDER (or ollama) and its configured model. */
+export function configuredDefaultModel() {
+  const provider = providers.has(config.routing.primary) ? config.routing.primary : 'ollama';
+  const model = getProviderConfig(provider).model || null;
+  return { provider, model, label: model };
+}
+
+/**
+ * The effective default generation model: the persisted selection from
+ * /models or Settings → Model when one is set, else the .env default.
+ */
+export function getDefaultModel() {
+  const override = loadModelSelection();
+  const configured = configuredDefaultModel();
+  return override
+    ? { ...override, source: 'override', configured }
+    : { ...configured, source: 'env', configured };
 }
 
 const SYSTEM_PROMPT = `You are the application generator for LLM OS, an operating system whose programs are written by AI on demand. You write ONE complete, self-contained program as a single HTML document that runs inside a sandboxed window.
@@ -335,6 +358,17 @@ export function selectProvider(complexity) {
  * Falls back to static selectProvider() if monitor has no data.
  */
 export async function selectBestProvider(complexity) {
+  // A persisted default model (/models, Settings → Model) overrides the
+  // .env routing until reset. It was validated against the offered list
+  // when saved; the router model is separate and unaffected.
+  const override = loadModelSelection();
+  if (override && providers.has(override.provider)) {
+    const prov = providers.get(override.provider);
+    if (prov.isAvailable(getProviderConfig(override.provider))) {
+      return { provider: override.provider, model: override.model };
+    }
+  }
+
   // Explicit routing overrides everything
   const primary = config.routing.primary;
   if (primary && providers.has(primary)) {

@@ -1183,6 +1183,9 @@
   .display-ask input { flex: 1; background: var(--bg-primary); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: 13px var(--font-sans); }
   .display-ask input:focus { outline: none; border-color: var(--accent); }
   .settings-tab-content { display: none; }
+  .help-commands { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0 0 16px; font-size: 13px; }
+  .help-commands code { font-family: var(--font-mono); color: var(--accent); white-space: nowrap; }
+  .help-commands span { color: var(--text-secondary); }
   .settings-tab-content.active { display: block; }
 
   /* Usage dashboard */
@@ -1386,6 +1389,7 @@
       <button class="settings-tab active" data-tab="si-tab">Self-Improvement</button>
       <button class="settings-tab" data-tab="usage-tab">Usage</button>
       <button class="settings-tab" data-tab="display-tab">Display</button>
+      <button class="settings-tab" data-tab="model-tab">Model</button>
     </div>
     <div class="settings-body">
       <!-- Self-Improvement Tab -->
@@ -1440,6 +1444,21 @@
           <button type="submit">Apply</button>
         </form>
         <p class="settings-desc" id="display-current"></p>
+      </div>
+
+      <!-- Model Tab -->
+      <div class="settings-tab-content" id="model-tab">
+        <p class="settings-desc">
+          The default model that writes new apps. Pick one, or type
+          <code>/models</code> / <code>/model &lt;name&gt;</code> in the prompt — same setting,
+          same validation. The choice is saved and overrides the .env default until reset.
+        </p>
+        <p class="settings-desc" id="model-current"></p>
+        <div class="upgrade-models" id="model-list"></div>
+        <div class="settings-global">
+          <button id="model-apply">Set as default</button>
+          <button id="model-reset">Reset to .env default</button>
+        </div>
       </div>
     </div>
     <div class="settings-stats" id="si-stats"></div>
@@ -2931,6 +2950,203 @@ async function loadDisplay() {
   } catch {}
 }
 
+
+// --- Slash commands: /help, /models, /model ---
+// The default model is an OS setting like display scale: settable by
+// clicking (Settings → Model, the /models dialog) or by saying it
+// (/model <name>), both through the same server-side validation against
+// the offered list. Every switch leaves a receipt in this event log and
+// the server log — it changes who writes code that requests capabilities.
+
+const SLASH_COMMANDS = [
+  ['/theme <description>', 'Design a theme from a description (/theme reset for default)'],
+  ['/desktop <preset|description>', 'Change the desktop layout: taskbar, dock, classic, or describe it'],
+  ['/display <size|description>', 'Set display scale: 125%, bigger text, or reset'],
+  ['/status', 'Show the system status report'],
+  ['/models', 'Pick the default generation model from a list'],
+  ['/model <name>', 'Set the default generation model by name (/model reset for the .env default)'],
+  ['/help', 'List these slash commands'],
+];
+
+function helpCommand() {
+  if (document.getElementById('help-dialog')) return;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.id = 'help-dialog';
+  const modal = document.createElement('div');
+  modal.className = 'modal upgrade-modal';
+  const h = document.createElement('h3');
+  h.textContent = 'Slash commands';
+  const list = document.createElement('div');
+  list.className = 'help-commands';
+  for (const [usage, desc] of SLASH_COMMANDS) {
+    const code = document.createElement('code');
+    code.textContent = usage;
+    const span = document.createElement('span');
+    span.textContent = desc;
+    list.append(code, span);
+  }
+  const row = document.createElement('div');
+  row.className = 'btn-row';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn-approve';
+  closeBtn.textContent = 'Close';
+  row.append(closeBtn);
+  modal.append(h, list, row);
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  closeBtn.onclick = close;
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+  overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  closeBtn.focus();
+}
+
+const fmtModel = (m) => m ? `${m.provider}/${m.model}` : 'none';
+
+async function postModelSetting(path, payload) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const close = (data.suggestions || []).map(fmtModel);
+    throw new Error((data.error || 'Model selection rejected')
+      + (close.length ? `. Close matches: ${close.join(', ')}` : ''));
+  }
+  // Receipt: old -> new, and where the switch came from.
+  log(`Default model changed: ${fmtModel(data.previous)} -> ${fmtModel(data.current)} (source: ${data.source})`, 'ok');
+  return data;
+}
+
+const setDefaultModel = (payload, source) => postModelSetting('/api/model', { ...payload, source });
+const resetDefaultModel = (source) => postModelSetting('/api/model/reset', { source });
+
+function modelRadioRows(models, current, radioName, onPick) {
+  return models.map((m) => {
+    const row = document.createElement('label');
+    row.className = 'upgrade-model';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = radioName;
+    radio.checked = !!current && m.provider === current.provider && m.model === current.model;
+    radio.onchange = () => onPick(m);
+    const name = document.createElement('span');
+    name.className = 'um-name';
+    name.textContent = m.label + (radio.checked ? '  (current default)' : '');
+    const tier = document.createElement('span');
+    tier.className = 'um-tier';
+    tier.textContent = '▮'.repeat(Math.max(1, Math.round(m.tier / 2))) + '▯'.repeat(Math.max(0, 5 - Math.round(m.tier / 2)));
+    tier.title = `capability tier ${m.tier}`;
+    const price = document.createElement('span');
+    price.className = 'um-price';
+    price.textContent = fmtPrice(m);
+    row.append(radio, name, tier, price);
+    return row;
+  });
+}
+
+async function modelsCommand() {
+  if (document.getElementById('models-dialog')) return;
+  let data;
+  try { data = await fetch('/api/model').then((r) => r.json()); } catch {}
+  const models = data?.models || [];
+  if (!models.length) { log('No models available — configure Ollama or an API key', 'warn'); return; }
+  const current = data.current;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.id = 'models-dialog';
+  const modal = document.createElement('div');
+  modal.className = 'modal upgrade-modal';
+  const h = document.createElement('h3');
+  h.textContent = 'Default model';
+  const hint = document.createElement('p');
+  hint.className = 'evolve-hint';
+  hint.textContent = `New apps are written by ${fmtModel(current)}`
+    + (current.source === 'override'
+      ? ` (saved choice; .env default is ${fmtModel(current.configured)})`
+      : ' (.env default)')
+    + '. Pick a model to make it the default; the choice is saved until reset.';
+  const list = document.createElement('div');
+  list.className = 'upgrade-models';
+  let chosen = models.find((m) => m.provider === current.provider && m.model === current.model) || models[0];
+  list.append(...modelRadioRows(models, current, 'default-model', (m) => { chosen = m; }));
+
+  const row = document.createElement('div');
+  row.className = 'btn-row';
+  const reset = document.createElement('button');
+  reset.className = 'btn-deny';
+  reset.textContent = 'Reset to .env';
+  const cancel = document.createElement('button');
+  cancel.className = 'btn-deny';
+  cancel.textContent = 'Cancel';
+  const go = document.createElement('button');
+  go.className = 'btn-approve';
+  go.textContent = 'Set default';
+  row.append(reset, cancel, go);
+  modal.append(h, hint, list, row);
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  go.focus();
+
+  const close = () => overlay.remove();
+  cancel.onclick = close;
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+  overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  go.onclick = async () => {
+    try {
+      await setDefaultModel({ provider: chosen.provider, model: chosen.model }, 'dialog');
+      close();
+    } catch (err) { log(`Model: ${err.message}`, 'error'); }
+  };
+  reset.onclick = async () => {
+    try {
+      await resetDefaultModel('dialog');
+      close();
+    } catch (err) { log(`Model: ${err.message}`, 'error'); }
+  };
+}
+
+async function modelCommand(arg) {
+  try {
+    if (!arg) {
+      const data = await fetch('/api/model').then((r) => r.json());
+      log(`Default model is ${fmtModel(data.current)}${data.current.source === 'override' ? ' (saved choice)' : ' (.env default)'}. Usage: /models | /model <name> | /model reset`, 'info');
+      return;
+    }
+    if (/^reset$/i.test(arg)) { await resetDefaultModel('slash'); return; }
+    await setDefaultModel({ name: arg }, 'slash');
+  } catch (err) {
+    log(`Model: ${err.message}`, 'error');
+  }
+}
+
+// Settings → Model: the same setting, by pointing and clicking.
+let modelSettingsChoice = null;
+
+async function loadModelSettings() {
+  const list = document.getElementById('model-list');
+  const cur = document.getElementById('model-current');
+  if (!list || !cur) return;
+  try {
+    const data = await fetch('/api/model').then((r) => r.json());
+    const current = data.current;
+    modelSettingsChoice = (data.models || []).find(
+      (m) => m.provider === current.provider && m.model === current.model) || null;
+    cur.textContent = `Current default: ${fmtModel(current)}`
+      + (current.source === 'override'
+        ? ` (saved choice; .env default is ${fmtModel(current.configured)})`
+        : ' (.env default)');
+    list.replaceChildren(...modelRadioRows(
+      data.models || [], current, 'settings-default-model', (m) => { modelSettingsChoice = m; }));
+  } catch (err) {
+    cur.textContent = `Failed to load models: ${err.message}`;
+  }
+}
+
 // --- Launcher: the "Prompt" button ---
 
 function openLauncher() {
@@ -3191,6 +3407,20 @@ async function generateApp(prompt, options = {}) {
   if (deskCmd) return desktopCommand(deskCmd[1].trim());
   const displayCmd = prompt.match(/^\/display\b\s*(.*)$/i);
   if (displayCmd) return displayCommand(displayCmd[1].trim());
+  if (/^\/models\s*$/i.test(prompt)) return modelsCommand();
+  const modelCmd = prompt.match(/^\/model\b\s*(.*)$/i);
+  if (modelCmd) return modelCommand(modelCmd[1].trim());
+  if (/^\/help\b/i.test(prompt)) return helpCommand();
+  // Unknown slash commands get an error, not an app. Only command-shaped
+  // input is intercepted: a slash followed by one bare word token (then
+  // optional arguments). A prompt starting with a path ("/home/user/notes
+  // viewer", "/usr/bin/env helper") contains another slash or a dot in
+  // the first token, so it still generates an app as before.
+  const unknownCmd = prompt.trim().match(/^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s+[\s\S]*)?$/);
+  if (unknownCmd) {
+    log(`Unknown command: /${unknownCmd[1]} — type /help to list slash commands`, 'warn');
+    return;
+  }
   generating = true;
   generateBtn.disabled = true;
   generateBtn.innerHTML = '<span class="spinner"></span> Generating...';
@@ -3957,6 +4187,9 @@ function openSettings() {
   if (document.querySelector('.settings-tab.active')?.dataset.tab === 'usage-tab') {
     loadUsage();
   }
+  if (document.querySelector('.settings-tab.active')?.dataset.tab === 'model-tab') {
+    loadModelSettings();
+  }
 }
 function closeSettings() {
   settingsOverlay.classList.add('hidden');
@@ -3970,6 +4203,7 @@ for (const tab of document.querySelectorAll('.settings-tab')) {
     tab.classList.add('active');
     document.getElementById(tab.dataset.tab).classList.add('active');
     if (tab.dataset.tab === 'usage-tab') loadUsage();
+    if (tab.dataset.tab === 'model-tab') loadModelSettings();
   });
 }
 
@@ -4076,6 +4310,20 @@ window._siReset = async (id) => {
   loadSettings();
 };
 
+document.getElementById('model-apply').addEventListener('click', async () => {
+  if (!modelSettingsChoice) { log('Model: pick a model first', 'warn'); return; }
+  try {
+    await setDefaultModel(
+      { provider: modelSettingsChoice.provider, model: modelSettingsChoice.model }, 'settings');
+    loadModelSettings();
+  } catch (err) { log(`Model: ${err.message}`, 'error'); }
+});
+document.getElementById('model-reset').addEventListener('click', async () => {
+  try {
+    await resetDefaultModel('settings');
+    loadModelSettings();
+  } catch (err) { log(`Model: ${err.message}`, 'error'); }
+});
 settingsBtn.addEventListener('click', openSettings);
 settingsClose.addEventListener('click', closeSettings);
 settingsOverlay.addEventListener('click', (e) => {

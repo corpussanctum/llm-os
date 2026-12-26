@@ -5,7 +5,8 @@ import { fileURLToPath } from 'url';
 import { config } from './kernel/config.js';
 // Before anything that reads user data (see data-init.js)
 import { dataMigration } from './kernel/data-init.js';
-import { generate, generateProcess, getProviders, evolve, complete, extractManifest, generateTheme, generateDesktop, listUpgradeModels, SDK_VERSION, generateDisplay } from './kernel/gateway.js';
+import { generate, generateProcess, getProviders, evolve, complete, extractManifest, generateTheme, generateDesktop, listUpgradeModels, SDK_VERSION, generateDisplay, getDefaultModel } from './kernel/gateway.js';
+import { saveModelSelection, resetModelSelection, formatModelSelection } from './kernel/model-settings.js';
 import { loadDisplay, saveDisplay, resetDisplay, validateDisplay, parseDisplayDirect, SCALE_STEPS, SCALE_MIN, SCALE_MAX } from './kernel/display.js';
 import { loadTheme, saveTheme, resetTheme, validateTheme } from './kernel/theme.js';
 import { loadLayout, saveLayout, resetLayout, validateLayout, resolvePreset, PRESETS as DESKTOP_PRESETS } from './kernel/desktop.js';
@@ -34,6 +35,17 @@ import { probe as probeResources, getResourceSummary } from './kernel/resource-m
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf-8'));
 const VERSION = pkg.version;
+
+// A default-model switch changes who writes code that then requests
+// capabilities, so every switch leaves a receipt in the server log (the
+// shell mirrors it into its event log), like the analyzer pass.
+const MODEL_SWITCH_SOURCES = new Set(['slash', 'dialog', 'settings']);
+function modelSwitchSource(value) {
+  return MODEL_SWITCH_SOURCES.has(value) ? value : 'slash';
+}
+function logModelSwitch(previous, current, source) {
+  console.log(`[model] Default model changed: ${formatModelSelection(previous)} -> ${formatModelSelection(current)} (source: ${source})`);
+}
 
 const MIME_TYPES = {
   '.html': 'text/html',
@@ -460,6 +472,46 @@ Explain in two or three short sentences what this means for the user and exactly
       return;
     }
 
+    // GET /api/model — the effective default generation model (persisted
+    // selection or .env), the .env default it overrides, and every model
+    // that can be picked. Backs /models, /model and Settings → Model.
+    if (method === 'GET' && url === '/api/model') {
+      sendJson(res, 200, { current: getDefaultModel(), models: await listUpgradeModels() });
+      return;
+    }
+
+    // POST /api/model — { provider, model } (dialog / Settings) or
+    // { name } (typed /model <name>), plus source for the receipt.
+    // Validated server-side against the offered list; a name that is not
+    // offered is rejected with close matches and changes nothing.
+    if (method === 'POST' && url === '/api/model') {
+      const input = JSON.parse(body);
+      const source = modelSwitchSource(input.source);
+      const previous = getDefaultModel();
+      try {
+        const selection = saveModelSelection(input, await listUpgradeModels());
+        const current = getDefaultModel();
+        logModelSwitch(previous, current, source);
+        sendJson(res, 200, { previous, current, selection, source });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message, problems: err.problems || [err.message], suggestions: err.suggestions || [] });
+      }
+      return;
+    }
+
+    // POST /api/model/reset — back to the .env default
+    if (method === 'POST' && url === '/api/model/reset') {
+      let input = {};
+      try { input = JSON.parse(body || '{}'); } catch {}
+      const source = modelSwitchSource(input.source);
+      const previous = getDefaultModel();
+      resetModelSelection();
+      const current = getDefaultModel();
+      logModelSwitch(previous, current, source);
+      sendJson(res, 200, { previous, current, source });
+      return;
+    }
+
     // GET /api/theme — current system theme
     if (method === 'GET' && url === '/api/theme') {
       sendJson(res, 200, loadTheme());
@@ -702,6 +754,7 @@ Explain in two or three short sentences what this means for the user and exactly
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         providers: providerStatus,
+        defaultModel: getDefaultModel(),
         ollama: providerStatus.ollama?.available || false,
         claude: providerStatus.claude?.available || false,
         docker,
