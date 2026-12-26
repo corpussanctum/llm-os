@@ -7,6 +7,8 @@ import { config } from './kernel/config.js';
 import { dataMigration } from './kernel/data-init.js';
 import { generate, generateProcess, getProviders, evolve, complete, extractManifest, generateTheme, generateDesktop, listUpgradeModels, SDK_VERSION, generateDisplay, getDefaultModel } from './kernel/gateway.js';
 import { saveModelSelection, resetModelSelection, formatModelSelection } from './kernel/model-settings.js';
+import { addMcpServer, removeMcpServer, updateMcpServer } from './kernel/mcp-settings.js';
+import { listMcpServersWithStatus, invalidateMcpServer, recordMcpConfigChange } from './kernel/mcp.js';
 import { loadDisplay, saveDisplay, resetDisplay, validateDisplay, parseDisplayDirect, SCALE_STEPS, SCALE_MIN, SCALE_MAX } from './kernel/display.js';
 import { loadTheme, saveTheme, resetTheme, validateTheme } from './kernel/theme.js';
 import { loadLayout, saveLayout, resetLayout, validateLayout, resolvePreset, PRESETS as DESKTOP_PRESETS } from './kernel/desktop.js';
@@ -145,7 +147,7 @@ function fsErrorMessage(err, vpath) {
  */
 async function respond(res, stream, job) {
   if (!stream) {
-    sendJson(res, 200, await job(undefined));
+    sendJson(res, 200, await job(undefined, undefined, (m) => console.log(`[event] ${m}`)));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-cache' });
@@ -167,8 +169,12 @@ async function respond(res, stream, job) {
     pending = '';
     res.write(line({ type: 'reset' }));
   };
+  const onEvent = (message) => {
+    flush();
+    res.write(line({ type: 'log', message: String(message).slice(0, 500) }));
+  };
   try {
-    const result = await job(onText, onReset);
+    const result = await job(onText, onReset, onEvent);
     clearTimeout(timer);
     flush();
     res.end(line({ type: 'result', ...result }));
@@ -405,8 +411,8 @@ async function handleAPI(method, fullUrl, body, res) {
         res.end('Missing prompt');
         return;
       }
-      await respond(res, stream, async (onText, onReset) => {
-        const result = await generate(prompt, { force, fresh, onText, onReset });
+      await respond(res, stream, async (onText, onReset, onEvent) => {
+        const result = await generate(prompt, { force, fresh, onText, onReset, onEvent });
         if (result.needsClarification) return result;
         // Declared-only: prompt keywords never add grantable capabilities.
         // Substring guesses read "no filesystem" as a request for fs caps.
@@ -421,8 +427,8 @@ async function handleAPI(method, fullUrl, body, res) {
     // POST /api/evolve — modify or repair an app: { code, instruction?, errors?, prompt?, stream? }
     if (method === 'POST' && url === '/api/evolve') {
       const input = JSON.parse(body);
-      await respond(res, input.stream, async (onText, onReset) => {
-        const result = await evolve(input, { onText, onReset });
+      await respond(res, input.stream, async (onText, onReset, onEvent) => {
+        const result = await evolve(input, { onText, onReset, onEvent });
         result.declaredCapabilities = declaredCapabilities(result.code);
         result.capabilities = result.declaredCapabilities;
         return result;
@@ -509,6 +515,86 @@ Explain in two or three short sentences what this means for the user and exactly
       const current = getDefaultModel();
       logModelSwitch(previous, current, source);
       sendJson(res, 200, { previous, current, source });
+      return;
+    }
+
+
+    // --- MCP tool sources (/mcp, Settings → MCP) ---
+    // Human-only admin surface, same LAN trust as /api/model. The allowlist
+    // in data/mcp.json is the ceiling for generation-time tool use; no
+    // app-reachable endpoint mutates it. Secrets are env var names only and
+    // are never returned here.
+
+    // GET /api/mcp-servers — configured servers with live status + tools
+    if (method === 'GET' && url === '/api/mcp-servers') {
+      sendJson(res, 200, { servers: await listMcpServersWithStatus() });
+      return;
+    }
+
+    // POST /api/mcp-servers — add { name, command, args?, envRefs? } (stdio)
+    // or { name, url, allowPrivate?, envRefs? } (http), plus source.
+    // Validated server-side; discovery runs immediately so status is real.
+    if (method === 'POST' && url === '/api/mcp-servers') {
+      const input = JSON.parse(body);
+      const source = modelSwitchSource(input.source);
+      try {
+        const server = addMcpServer(input);
+        recordMcpConfigChange('add', server.name, source);
+        const servers = await listMcpServersWithStatus();
+        sendJson(res, 200, { server: servers.find((x) => x.name === server.name), servers, source });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message, problems: err.problems || [err.message] });
+      }
+      return;
+    }
+
+    // GET /api/mcp-servers/:name/tools — rediscover one server's tools
+    const mcpToolsMatch = url.match(/^\/api\/mcp-servers\/([^/]+)\/tools$/);
+    if (method === 'GET' && mcpToolsMatch) {
+      const name = decodeURIComponent(mcpToolsMatch[1]);
+      invalidateMcpServer(name);
+      const servers = await listMcpServersWithStatus();
+      const server = servers.find((x) => x.name === name);
+      if (!server) { sendJson(res, 404, { error: `no MCP server named "${name}"` }); return; }
+      sendJson(res, 200, { server, servers });
+      return;
+    }
+
+    // POST /api/mcp-servers/:name — { enabled?, tools?, source } toggles.
+    // The definition (command/url) is immutable; change means remove+re-add.
+    const mcpServerMatch = url.match(/^\/api\/mcp-servers\/([^/]+)$/);
+    if (method === 'POST' && mcpServerMatch) {
+      const name = decodeURIComponent(mcpServerMatch[1]);
+      const input = JSON.parse(body || '{}');
+      const source = modelSwitchSource(input.source);
+      try {
+        const before = (await listMcpServersWithStatus()).find((x) => x.name === name);
+        updateMcpServer(name, input);
+        if (input.enabled === false) invalidateMcpServer(name);
+        const action = input.enabled !== undefined
+          ? (input.enabled ? 'enable' : 'disable')
+          : 'tools';
+        recordMcpConfigChange(action, name, source);
+        const servers = await listMcpServersWithStatus();
+        sendJson(res, 200, { previous: before || null, server: servers.find((x) => x.name === name), servers, source });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message, problems: err.problems || [err.message] });
+      }
+      return;
+    }
+
+    // DELETE /api/mcp-servers/:name?source=slash|settings
+    if (method === 'DELETE' && mcpServerMatch) {
+      const name = decodeURIComponent(mcpServerMatch[1]);
+      const source = modelSwitchSource(new URL(`http://x${fullUrl}`).searchParams.get('source'));
+      try {
+        removeMcpServer(name);
+        invalidateMcpServer(name);
+        recordMcpConfigChange('remove', name, source);
+        sendJson(res, 200, { removed: name, servers: await listMcpServersWithStatus(), source });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message, problems: err.problems || [err.message] });
+      }
       return;
     }
 

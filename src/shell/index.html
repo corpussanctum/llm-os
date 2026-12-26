@@ -1390,6 +1390,7 @@
       <button class="settings-tab" data-tab="usage-tab">Usage</button>
       <button class="settings-tab" data-tab="display-tab">Display</button>
       <button class="settings-tab" data-tab="model-tab">Model</button>
+      <button class="settings-tab" data-tab="mcp-tab">MCP</button>
     </div>
     <div class="settings-body">
       <!-- Self-Improvement Tab -->
@@ -1458,6 +1459,34 @@
         <div class="settings-global">
           <button id="model-apply">Set as default</button>
           <button id="model-reset">Reset to .env default</button>
+        </div>
+      </div>
+
+      <!-- MCP Tab -->
+      <div class="settings-tab-content" id="mcp-tab">
+        <p class="settings-desc">
+          MCP tool sources the generation model may call while writing apps.
+          Only enabled servers and tools are exposed; every call is receipted.
+          Same setting as <code>/mcp</code> in the prompt.
+        </p>
+        <div id="mcp-list"></div>
+        <h3 style="margin-top:16px;color:var(--text-primary);font-size:14px;">Add a server</h3>
+        <p class="settings-desc">
+          A stdio command installs code that runs as you on this machine —
+          only add servers you trust. Secrets are passed by environment
+          variable <em>name</em> only; values are never stored or shown.
+        </p>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <input id="mcp-add-name" placeholder="name (slug, e.g. filesystem)" autocomplete="off"
+            style="background:var(--bg-tertiary, #1a1a2e);border:1px solid var(--border, #2a2a4a);border-radius:4px;padding:6px 10px;color:var(--text-primary, #e0e0f0);font-size:12px;">
+          <input id="mcp-add-target" placeholder="command + args, or https://… URL" autocomplete="off"
+            style="background:var(--bg-tertiary, #1a1a2e);border:1px solid var(--border, #2a2a4a);border-radius:4px;padding:6px 10px;color:var(--text-primary, #e0e0f0);font-size:12px;">
+          <input id="mcp-add-env" placeholder="env var names, comma-separated (optional)" autocomplete="off"
+            style="background:var(--bg-tertiary, #1a1a2e);border:1px solid var(--border, #2a2a4a);border-radius:4px;padding:6px 10px;color:var(--text-primary, #e0e0f0);font-size:12px;">
+          <label style="font-size:12px;display:flex;gap:6px;align-items:center;">
+            <input type="checkbox" id="mcp-add-private"> URL is on my LAN (allow private address)
+          </label>
+          <div class="settings-global"><button id="mcp-add-btn">Add MCP server</button></div>
         </div>
       </div>
     </div>
@@ -2570,6 +2599,7 @@ async function streamJob(url, body, live) {
       const msg = JSON.parse(line);
       if (msg.type === 'delta') live?.append(msg.text);
       else if (msg.type === 'reset') live?.reset();
+      else if (msg.type === 'log') log(msg.message, 'info');
       else if (msg.type === 'error') throw new Error(msg.message);
       else if (msg.type === 'result') { delete msg.type; result = msg; }
     }
@@ -2965,6 +2995,10 @@ const SLASH_COMMANDS = [
   ['/status', 'Show the system status report'],
   ['/models', 'Pick the default generation model from a list'],
   ['/model <name>', 'Set the default generation model by name (/model reset for the .env default)'],
+  ['/mcp [list]', 'List MCP tool servers and their status'],
+  ['/mcp add <name> <command...|url>', 'Add an MCP server (asks before installing)'],
+  ['/mcp remove|enable|disable <name>', 'Remove or toggle an MCP server'],
+  ['/mcp tools <name>', 'Enable/disable individual MCP tools'],
   ['/help', 'List these slash commands'],
 ];
 
@@ -3145,6 +3179,299 @@ async function loadModelSettings() {
   } catch (err) {
     cur.textContent = `Failed to load models: ${err.message}`;
   }
+}
+
+
+// --- Slash command: /mcp (MCP tool sources) ---
+// Enabled MCP servers are the ceiling for generation-time tool use: the
+// model can only call tools from servers the human added and left enabled,
+// and every call leaves a receipt. Adding a stdio server installs code that
+// runs as the user, so the exact command line is shown for approval first —
+// here and in Settings → MCP, through the same server-side validation.
+
+function mcpCommandLine(server) {
+  return server.transport === 'http'
+    ? server.url
+    : [server.command, ...(server.args || [])].join(' ');
+}
+
+async function mcpFetch(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data.problems || [data.error || 'MCP request rejected']).join('; '));
+  }
+  return data;
+}
+
+const mcpList = () => mcpFetch('/api/mcp-servers').then((d) => d.servers || []);
+
+function mcpStatusLine(s) {
+  const state = !s.enabled ? 'disabled'
+    : s.status === 'ok' ? `enabled, ${s.enabledToolCount}/${s.toolCount} tools`
+    : `enabled, unreachable${s.error ? ` (${s.error})` : ''}`;
+  return `${s.name} [${s.transport}] ${state} — ${mcpCommandLine(s)}`;
+}
+
+async function mcpListCommand() {
+  const servers = await mcpList();
+  if (!servers.length) {
+    log('MCP: no servers configured. Add one: /mcp add <name> <command...> or /mcp add <name> <url>', 'info');
+    return;
+  }
+  for (const s of servers) log(`MCP ${mcpStatusLine(s)}`, s.enabled && s.status !== 'ok' ? 'warn' : 'info');
+}
+
+/** Split a typed command line into tokens, honoring simple quotes. */
+function mcpTokenize(text) {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) tokens.push(m[1] ?? m[2] ?? m[3]);
+  return tokens;
+}
+
+/** Confirmation dialog: the exact command/URL being approved, plainly. */
+function mcpConfirmAdd(payload) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    const modal = document.createElement('div');
+    modal.className = 'modal upgrade-modal';
+    const h = document.createElement('h3');
+    h.textContent = `Add MCP server "${payload.name}"?`;
+    const warn = document.createElement('p');
+    warn.className = 'evolve-hint';
+    warn.textContent = payload.url
+      ? 'The generation model will be able to call this server\'s tools while writing apps. Every call is receipted; you can disable or remove it any time with /mcp.'
+      : 'This installs code that runs as you on this machine whenever its tools are used. Only add servers you trust. The generation model will be able to call its tools while writing apps; every call is receipted, and you can disable or remove it any time with /mcp.';
+    const code = document.createElement('code');
+    code.textContent = payload.url || [payload.command, ...(payload.args || [])].join(' ');
+    code.style.cssText = 'display:block;padding:8px;margin:8px 0;word-break:break-all;';
+    const row = document.createElement('div');
+    row.className = 'btn-row';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn-deny';
+    cancel.textContent = 'Cancel';
+    const go = document.createElement('button');
+    go.className = 'btn-approve';
+    go.textContent = 'Add server';
+    row.append(cancel, go);
+    modal.append(h, warn, code, row);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+    const done = (v) => { overlay.remove(); resolve(v); };
+    cancel.onclick = () => done(false);
+    go.onclick = () => done(true);
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done(false); });
+    go.focus();
+  });
+}
+
+async function mcpAdd(payload, source) {
+  if (!(await mcpConfirmAdd(payload))) { log('MCP: add cancelled', 'info'); return null; }
+  const data = await mcpFetch('/api/mcp-servers', {
+    method: 'POST',
+    body: JSON.stringify({ ...payload, source }),
+  });
+  const s = data.server;
+  log(`MCP server added: ${mcpStatusLine(s)} (source: ${source})`, s.status === 'ok' ? 'ok' : 'warn');
+  if (s.status === 'ok') {
+    log(`MCP ${s.name} tools: ${s.tools.map((t) => t.name).join(', ') || '(none)'}`, 'info');
+  }
+  return data;
+}
+
+async function mcpToolsCommand(name) {
+  if (!name) { log('Usage: /mcp tools <name>', 'warn'); return; }
+  const data = await mcpFetch(`/api/mcp-servers/${encodeURIComponent(name)}/tools`);
+  const s = data.server;
+  if (!s.tools.length) { log(`MCP ${name}: no tools discovered${s.error ? ` (${s.error})` : ''}`, 'warn'); return; }
+  // Toggle dialog: per-tool enable, same endpoint as Settings.
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  const modal = document.createElement('div');
+  modal.className = 'modal upgrade-modal';
+  const h = document.createElement('h3');
+  h.textContent = `MCP tools — ${name}`;
+  const hint = document.createElement('p');
+  hint.className = 'evolve-hint';
+  hint.textContent = 'Only enabled tools are exposed to the generation model. Changes take effect immediately.';
+  const list = document.createElement('div');
+  list.className = 'upgrade-models';
+  for (const tool of s.tools) {
+    const row = document.createElement('label');
+    row.className = 'upgrade-model';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = tool.enabled;
+    box.onchange = async () => {
+      try {
+        await mcpFetch(`/api/mcp-servers/${encodeURIComponent(name)}`, {
+          method: 'POST',
+          body: JSON.stringify({ tools: { [tool.name]: box.checked }, source: 'slash' }),
+        });
+        log(`MCP tool ${name}/${tool.name} ${box.checked ? 'enabled' : 'disabled'} (source: slash)`, 'ok');
+      } catch (err) { log(`MCP: ${err.message}`, 'error'); box.checked = !box.checked; }
+    };
+    const label = document.createElement('span');
+    label.className = 'um-name';
+    label.textContent = tool.name + (tool.description ? ` — ${tool.description}` : '');
+    row.append(box, label);
+    list.append(row);
+  }
+  const row = document.createElement('div');
+  row.className = 'btn-row';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn-approve';
+  closeBtn.textContent = 'Close';
+  closeBtn.onclick = () => overlay.remove();
+  row.append(closeBtn);
+  modal.append(h, hint, list, row);
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) overlay.remove(); });
+}
+
+async function mcpCommand(arg) {
+  try {
+    const tokens = mcpTokenize(arg || '');
+    const sub = (tokens[0] || 'list').toLowerCase();
+    if (sub === 'list' || sub === 'ls') return await mcpListCommand();
+    if (sub === 'add') {
+      const [, name, ...rest] = tokens;
+      if (!name || !rest.length) {
+        log('Usage: /mcp add <name> <command...> | /mcp add <name> <url> [--allow-private] [--env NAME,...]', 'warn');
+        return;
+      }
+      const payload = { name };
+      const positional = [];
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '--allow-private') payload.allowPrivate = true;
+        else if (rest[i] === '--env') payload.envRefs = (rest[++i] || '').split(',').filter(Boolean);
+        else positional.push(rest[i]);
+      }
+      if (/^https?:\/\//i.test(positional[0] || '')) payload.url = positional[0];
+      else { payload.command = positional[0]; payload.args = positional.slice(1); }
+      await mcpAdd(payload, 'slash');
+      return;
+    }
+    if (sub === 'remove' || sub === 'rm') {
+      const name = tokens[1];
+      if (!name) { log('Usage: /mcp remove <name>', 'warn'); return; }
+      await mcpFetch(`/api/mcp-servers/${encodeURIComponent(name)}?source=slash`, { method: 'DELETE' });
+      log(`MCP server removed: ${name} (source: slash)`, 'ok');
+      return;
+    }
+    if (sub === 'enable' || sub === 'disable') {
+      const name = tokens[1];
+      if (!name) { log(`Usage: /mcp ${sub} <name>`, 'warn'); return; }
+      const data = await mcpFetch(`/api/mcp-servers/${encodeURIComponent(name)}`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: sub === 'enable', source: 'slash' }),
+      });
+      log(`MCP ${mcpStatusLine(data.server)} (source: slash)`, 'ok');
+      return;
+    }
+    if (sub === 'tools') return await mcpToolsCommand(tokens[1]);
+    log('Usage: /mcp [list] | /mcp add <name> <command...|url> | /mcp remove|enable|disable <name> | /mcp tools <name>', 'warn');
+  } catch (err) {
+    log(`MCP: ${err.message}`, 'error');
+  }
+}
+
+// Settings → MCP: the same allowlist, by pointing and clicking.
+async function loadMcpSettings() {
+  const list = document.getElementById('mcp-list');
+  if (!list) return;
+  try {
+    const servers = await mcpList();
+    list.replaceChildren();
+    if (!servers.length) {
+      const p = document.createElement('p');
+      p.className = 'settings-desc';
+      p.textContent = 'No MCP servers configured yet.';
+      list.append(p);
+      return;
+    }
+    for (const s of servers) {
+      const box = document.createElement('div');
+      box.style.cssText = 'border:1px solid var(--border, #2a2a4a);border-radius:6px;padding:8px 10px;margin-bottom:8px;';
+      const title = document.createElement('div');
+      title.textContent = mcpStatusLine(s);
+      title.style.cssText = 'font-size:12px;margin-bottom:6px;word-break:break-all;';
+      box.append(title);
+      for (const tool of s.tools) {
+        const row = document.createElement('label');
+        row.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:12px;margin:2px 0;';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = tool.enabled;
+        cb.onchange = async () => {
+          try {
+            await mcpFetch(`/api/mcp-servers/${encodeURIComponent(s.name)}`, {
+              method: 'POST',
+              body: JSON.stringify({ tools: { [tool.name]: cb.checked }, source: 'settings' }),
+            });
+            log(`MCP tool ${s.name}/${tool.name} ${cb.checked ? 'enabled' : 'disabled'} (source: settings)`, 'ok');
+          } catch (err) { log(`MCP: ${err.message}`, 'error'); cb.checked = !cb.checked; }
+        };
+        const label = document.createElement('span');
+        label.textContent = tool.name + (tool.description ? ` — ${tool.description}` : '');
+        row.append(cb, label);
+        box.append(row);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'settings-global';
+      const toggle = document.createElement('button');
+      toggle.textContent = s.enabled ? 'Disable' : 'Enable';
+      toggle.onclick = async () => {
+        try {
+          await mcpFetch(`/api/mcp-servers/${encodeURIComponent(s.name)}`, {
+            method: 'POST',
+            body: JSON.stringify({ enabled: !s.enabled, source: 'settings' }),
+          });
+          log(`MCP server ${s.enabled ? 'disabled' : 'enabled'}: ${s.name} (source: settings)`, 'ok');
+          loadMcpSettings();
+        } catch (err) { log(`MCP: ${err.message}`, 'error'); }
+      };
+      const remove = document.createElement('button');
+      remove.textContent = 'Remove';
+      remove.onclick = async () => {
+        try {
+          await mcpFetch(`/api/mcp-servers/${encodeURIComponent(s.name)}?source=settings`, { method: 'DELETE' });
+          log(`MCP server removed: ${s.name} (source: settings)`, 'ok');
+          loadMcpSettings();
+        } catch (err) { log(`MCP: ${err.message}`, 'error'); }
+      };
+      actions.append(toggle, remove);
+      box.append(actions);
+      list.append(box);
+    }
+  } catch (err) {
+    list.textContent = `Failed to load MCP servers: ${err.message}`;
+  }
+}
+
+async function mcpSettingsAdd() {
+  const name = document.getElementById('mcp-add-name').value.trim();
+  const target = document.getElementById('mcp-add-target').value.trim();
+  const envRefs = document.getElementById('mcp-add-env').value.split(',').map((x) => x.trim()).filter(Boolean);
+  const allowPrivate = document.getElementById('mcp-add-private').checked;
+  if (!name || !target) { log('MCP: name and command/URL are required', 'warn'); return; }
+  const payload = { name, envRefs, allowPrivate };
+  if (/^https?:\/\//i.test(target)) payload.url = target;
+  else {
+    const tokens = mcpTokenize(target);
+    payload.command = tokens[0];
+    payload.args = tokens.slice(1);
+  }
+  try {
+    if (await mcpAdd(payload, 'settings')) loadMcpSettings();
+  } catch (err) { log(`MCP: ${err.message}`, 'error'); }
 }
 
 // --- Launcher: the "Prompt" button ---
@@ -3410,6 +3737,8 @@ async function generateApp(prompt, options = {}) {
   if (/^\/models\s*$/i.test(prompt)) return modelsCommand();
   const modelCmd = prompt.match(/^\/model\b\s*(.*)$/i);
   if (modelCmd) return modelCommand(modelCmd[1].trim());
+  const mcpCmd = prompt.match(/^\/mcp\b\s*(.*)$/i);
+  if (mcpCmd) return mcpCommand(mcpCmd[1].trim());
   if (/^\/help\b/i.test(prompt)) return helpCommand();
   // Unknown slash commands get an error, not an app. Only command-shaped
   // input is intercepted: a slash followed by one bare word token (then
@@ -4190,6 +4519,9 @@ function openSettings() {
   if (document.querySelector('.settings-tab.active')?.dataset.tab === 'model-tab') {
     loadModelSettings();
   }
+  if (document.querySelector('.settings-tab.active')?.dataset.tab === 'mcp-tab') {
+    loadMcpSettings();
+  }
 }
 function closeSettings() {
   settingsOverlay.classList.add('hidden');
@@ -4204,6 +4536,7 @@ for (const tab of document.querySelectorAll('.settings-tab')) {
     document.getElementById(tab.dataset.tab).classList.add('active');
     if (tab.dataset.tab === 'usage-tab') loadUsage();
     if (tab.dataset.tab === 'model-tab') loadModelSettings();
+    if (tab.dataset.tab === 'mcp-tab') loadMcpSettings();
   });
 }
 
@@ -4324,6 +4657,7 @@ document.getElementById('model-reset').addEventListener('click', async () => {
     loadModelSettings();
   } catch (err) { log(`Model: ${err.message}`, 'error'); }
 });
+document.getElementById('mcp-add-btn').addEventListener('click', mcpSettingsAdd);
 settingsBtn.addEventListener('click', openSettings);
 settingsClose.addEventListener('click', closeSettings);
 settingsOverlay.addEventListener('click', (e) => {

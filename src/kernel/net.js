@@ -65,7 +65,7 @@ export function isPrivateAddress(ip) {
   return true; // not an IP at all → refuse
 }
 
-function safeLookup(hostname, options, callback) {
+export function safeLookup(hostname, options, callback) {
   dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
     if (err) return callback(err);
     const list = Array.isArray(addresses) ? addresses : [{ address: addresses, family: options.family || 4 }];

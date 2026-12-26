@@ -1,5 +1,6 @@
 // Ollama provider — local LLM inference
-// Endpoint: POST ${url}/api/generate
+// Endpoints: POST ${url}/api/generate (plain generation) and
+// POST ${url}/api/chat (tool-calling rounds; /api/generate has no tools)
 
 import { TruncatedOutputError } from './errors.js';
 
@@ -99,5 +100,94 @@ export const provider = {
       throw new TruncatedOutputError(data.response, `Ollama output truncated at ${options.maxTokens ?? 16384} tokens — try a larger model or simpler request`);
     }
     return data.response;
+  },
+
+  /**
+   * One /api/chat round with tool definitions. Returns the assistant
+   * message: { content, toolCalls: [{ name, arguments }], usage }.
+   * Content streams through options.onText when set, so the final code
+   * round is live in the shell exactly like plain generation.
+   */
+  async chat(messages, providerConfig, options = {}) {
+    let res;
+    try {
+      res = await fetch(`${providerConfig.url}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: providerConfig.model,
+          messages,
+          ...(options.tools?.length ? { tools: options.tools } : {}),
+          stream: !!options.onText,
+          options: {
+            temperature: options.temperature ?? 0.4,
+            num_predict: options.maxTokens ?? 16384,
+            num_ctx: options.numCtx ?? 32768,
+          },
+        }),
+      });
+    } catch (err) {
+      const url = providerConfig.url;
+      if (err.cause?.code === 'ECONNREFUSED' || err.message?.includes('fetch failed')) {
+        throw new Error(`Cannot reach Ollama at ${url} — is it running? Check OLLAMA_URL in .env`);
+      }
+      throw new Error(`Ollama connection failed (${url}): ${err.message}`);
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      if (res.status === 404 && text.includes('not found')) {
+        throw new Error(`Model "${providerConfig.model}" not found. Run: ollama pull ${providerConfig.model}`);
+      }
+      throw new Error(`Ollama error: ${res.status} ${text}`);
+    }
+
+    let content = '';
+    const toolCalls = [];
+    let usage = null;
+    let doneReason = null;
+    const absorb = (part) => {
+      const msg = part.message || {};
+      if (msg.content) {
+        content += msg.content;
+        options.onText?.(msg.content, content.length);
+      }
+      for (const call of msg.tool_calls || []) {
+        const fn = call.function || {};
+        if (!fn.name) continue;
+        let args = fn.arguments ?? {};
+        if (typeof args === 'string') {
+          try { args = JSON.parse(args); } catch { args = {}; }
+        }
+        toolCalls.push({ name: fn.name, arguments: args });
+      }
+      if (part.prompt_eval_count || part.eval_count) {
+        usage = { inputTokens: part.prompt_eval_count || 0, outputTokens: part.eval_count || 0 };
+      }
+      if (part.done_reason) doneReason = part.done_reason;
+    };
+
+    if (options.onText) {
+      const decoder = new TextDecoder();
+      let buf = '';
+      for await (const chunk of res.body) {
+        buf += decoder.decode(chunk, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const lineStr = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!lineStr) continue;
+          const part = JSON.parse(lineStr);
+          if (part.error) throw new Error(`Ollama error: ${part.error}`);
+          absorb(part);
+        }
+      }
+    } else {
+      absorb(await res.json());
+    }
+    if (usage) options.onUsage?.(usage);
+    if (doneReason === 'length' && !toolCalls.length) {
+      throw new TruncatedOutputError(content, `Ollama output truncated at ${options.maxTokens ?? 16384} tokens — try a larger model or simpler request`);
+    }
+    return { content, toolCalls, usage };
   },
 };
