@@ -19,6 +19,8 @@ export const SYSCALL_CAPS = Object.freeze({
   'fs:remove': 'fs:write',
   'net:request': 'network:http',
   'ai:complete': 'ai:generate',
+  'mcp:call': 'mcp:*', // dynamic: exact mcp:<server>/<tool> from payload, checked below
+  'mcp:tools': null, // lists only this app's granted MCP tools
   'clipboard:read': 'clipboard:rw',
   'clipboard:write': 'clipboard:rw',
   'ipc:publish': 'ipc:bus',
@@ -39,8 +41,13 @@ const HOTKEYS = ['switch-next', 'switch-prev', 'alt-up', 'launcher', 'upgrade'];
  * Check whether an app may perform a syscall.
  * @returns {string|null} error message, or null if allowed
  */
-export function checkSyscall(type, capabilities) {
+export function checkSyscall(type, capabilities, payload = {}) {
   if (!Object.prototype.hasOwnProperty.call(SYSCALL_CAPS, type)) return `Unknown SDK call: ${type}`;
+  if (type === 'mcp:call') {
+    const cap = `mcp:${payload.server}/${payload.tool}`;
+    if (!capabilities.includes(cap)) return `Permission denied: ${type} requires capability "${cap}"`;
+    return null;
+  }
   const cap = SYSCALL_CAPS[type];
   if (cap && !capabilities.includes(cap)) return `Permission denied: ${type} requires capability "${cap}"`;
   return null;
@@ -121,7 +128,7 @@ export class SandboxManager {
     const app = this.apps.get(appId);
     if (!app) return;
 
-    const denied = checkSyscall(type, app.capabilities);
+    const denied = checkSyscall(type, app.capabilities, payload);
     if (denied) {
       this._reply(app, id, null, denied);
       return;

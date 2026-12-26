@@ -8,7 +8,8 @@ import { dataMigration } from './kernel/data-init.js';
 import { generate, generateProcess, getProviders, evolve, complete, extractManifest, generateTheme, generateDesktop, listUpgradeModels, SDK_VERSION, generateDisplay, getDefaultModel } from './kernel/gateway.js';
 import { saveModelSelection, resetModelSelection, formatModelSelection } from './kernel/model-settings.js';
 import { addMcpServer, removeMcpServer, updateMcpServer } from './kernel/mcp-settings.js';
-import { listMcpServersWithStatus, invalidateMcpServer, recordMcpConfigChange } from './kernel/mcp.js';
+import { listMcpServersWithStatus, invalidateMcpServer, recordMcpConfigChange, callMcpToolByName, recordMcpReceipt, argsHash } from './kernel/mcp.js';
+import { searchMcpCatalog } from './kernel/mcp-catalog.js';
 import { loadDisplay, saveDisplay, resetDisplay, validateDisplay, parseDisplayDirect, SCALE_STEPS, SCALE_MIN, SCALE_MAX } from './kernel/display.js';
 import { loadTheme, saveTheme, resetTheme, validateTheme } from './kernel/theme.js';
 import { loadLayout, saveLayout, resetLayout, validateLayout, resolvePreset, PRESETS as DESKTOP_PRESETS } from './kernel/desktop.js';
@@ -17,7 +18,7 @@ import { bootReport, formatText as formatBootText } from './kernel/boot.js';
 import * as vfs from './kernel/vfs.js';
 import { request as netRequest } from './kernel/net.js';
 import { analyze, analyzeDockerfile } from './kernel/analyzer.js';
-import { grantCapabilities, declaredCapabilities, getAppStorage, checkCapability, inferAppType, initTokenKey, verifyToken, tokenKeyReady, revokeAll } from './kernel/capabilities.js';
+import { grantCapabilities, declaredCapabilities, getAppStorage, checkCapability, inferAppType, initTokenKey, verifyToken, tokenKeyReady, revokeAll, parseMcpCapability } from './kernel/capabilities.js';
 import { dockerPing } from './kernel/docker/client.js';
 import { buildImage, launchContainer, stopContainer, healthCheck, getContainerLogs, listProcesses, syncRunningContainers } from './kernel/docker/process-manager.js';
 import { findHandlers, getLineage, publishApp, getApp, searchApps, browseApps, getTags, getStats, recordLaunch, rateApp, updateSpec, deleteApp, syncCommunity, isCommunityApp } from './kernel/registry/store.js';
@@ -525,6 +526,16 @@ Explain in two or three short sentences what this means for the user and exactly
     // app-reachable endpoint mutates it. Secrets are env var names only and
     // are never returned here.
 
+    // GET /api/mcp-catalog?q= — search known MCP servers (official
+    // registry, server-side proxy + cache; curated fallback offline).
+    // Search/select never adds anything: selection prefills the same add
+    // confirmation as a manual entry, and only confirmation posts above.
+    if (method === 'GET' && url === '/api/mcp-catalog') {
+      const q = new URL(`http://x${fullUrl}`).searchParams.get('q') || '';
+      sendJson(res, 200, await searchMcpCatalog(q));
+      return;
+    }
+
     // GET /api/mcp-servers — configured servers with live status + tools
     if (method === 'GET' && url === '/api/mcp-servers') {
       sendJson(res, 200, { servers: await listMcpServersWithStatus() });
@@ -753,6 +764,37 @@ Explain in two or three short sentences what this means for the user and exactly
       return;
     }
 
+    // POST /api/mcp — MCP tool syscall: { appId, token, server, tool, args }
+    // Token must be for exactly mcp:<server>/<tool>, and the allowlist is
+    // re-checked at call time, so disabling a server/tool cuts off running
+    // apps immediately. Denials are receipted like calls.
+    if (method === 'POST' && url === '/api/mcp') {
+      const req = JSON.parse(body);
+      const cap = `mcp:${req.server}/${req.tool}`;
+      const parsed = parseMcpCapability(cap);
+      const denied = !parsed
+        ? 'invalid MCP server/tool name'
+        : await requireCap(req.appId, req.token, cap);
+      if (denied) {
+        recordMcpReceipt({
+          type: 'tool-call', caller: String(req.appId || 'unknown').slice(0, 80),
+          server: String(req.server || '').slice(0, 80) || null,
+          tool: String(req.tool || '').slice(0, 128),
+          argsHash: argsHash(req.args), resultBytes: 0, durationMs: 0,
+          verdict: 'denied', reason: denied,
+        });
+        sendJson(res, 403, { error: denied });
+        return;
+      }
+      const result = await callMcpToolByName(req.server, req.tool, req.args ?? {}, { caller: req.appId });
+      if (!result.ok) {
+        sendJson(res, result.denied ? 403 : 502, { error: result.text });
+        return;
+      }
+      sendJson(res, 200, { result: result.text, server: result.server, tool: result.tool });
+      return;
+    }
+
     // GET /api/registry/handlers?path=/a/b.csv — apps that can open a file
     if (method === 'GET' && url === '/api/registry/handlers') {
       const params = new URL(`http://x${fullUrl}`).searchParams;
@@ -951,7 +993,9 @@ Explain in two or three short sentences what this means for the user and exactly
     // POST /api/process/launch — start container
     if (method === 'POST' && url === '/api/process/launch') {
       const { appId, imageName, capabilities, config: containerConfig } = JSON.parse(body);
-      const result = await launchContainer(appId, imageName, capabilities, containerConfig);
+      const processCaps = (Array.isArray(capabilities) ? capabilities : [])
+        .filter(c => typeof c === 'string' && (c.startsWith('process:') || c === 'api:anthropic'));
+      const result = await launchContainer(appId, imageName, processCaps, containerConfig);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
       return;
@@ -1039,7 +1083,10 @@ Explain in two or three short sentences what this means for the user and exactly
       }
 
       const result = await generateProcess(prompt);
-      result.declaredCapabilities = declaredCapabilities(result.code);
+      // Process/Docker apps get no MCP access: a container would bypass
+      // kernel mediation, so mcp: caps are stripped, never offered.
+      result.declaredCapabilities = declaredCapabilities(result.code)
+        .filter(c => c.startsWith('process:') || c === 'api:anthropic');
       result.capabilities = result.declaredCapabilities;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));

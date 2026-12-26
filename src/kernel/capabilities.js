@@ -3,6 +3,7 @@
 // Key rotates each session; tokens expire after 4 hours.
 
 import { timingSafeEqual, randomBytes } from 'crypto';
+import { loadMcpServers, MCP_NAME_RE, MCP_TOOL_RE } from './mcp-settings.js';
 
 const CAPABILITY_TYPES = [
   // Iframe app capabilities
@@ -21,6 +22,37 @@ const CAPABILITY_TYPES = [
   'process:volume',
   'api:anthropic',
 ];
+
+// Dynamic per-tool MCP capabilities: mcp:<server>/<tool>. The pattern alone
+// grants nothing — a cap is grantable only when that exact server and tool
+// are enabled in data/mcp.json (the allowlist ceiling), the code declares
+// it (or the user approves it at runtime), and the user approves the grant.
+export function parseMcpCapability(cap) {
+  if (typeof cap !== 'string') return null;
+  const m = cap.match(/^mcp:([^/]+)\/(.+)$/);
+  if (!m || !MCP_NAME_RE.test(m[1]) || !MCP_TOOL_RE.test(m[2])) return null;
+  return { server: m[1], tool: m[2] };
+}
+export function isMcpCapability(cap) { return parseMcpCapability(cap) !== null; }
+export function mcpCapability(server, tool) { return `mcp:${server}/${tool}`; }
+
+/** MCP caps currently on the allowlist: enabled server + known enabled tool. */
+export function mcpAllowlistCapabilities(servers = null) {
+  const list = servers || loadMcpServers();
+  const caps = [];
+  for (const server of list) {
+    if (!server.enabled) continue;
+    for (const [tool, enabled] of Object.entries(server.tools || {})) {
+      if (enabled !== false && MCP_TOOL_RE.test(tool)) caps.push(mcpCapability(server.name, tool));
+    }
+  }
+  return caps;
+}
+export function isAllowlistedMcpCapability(cap, allowlist = null) {
+  if (!isMcpCapability(cap)) return false;
+  const allowed = allowlist ? new Set(allowlist) : new Set(mcpAllowlistCapabilities());
+  return allowed.has(cap);
+}
 
 // Keyword → capability mapping for auto-proposal
 const KEYWORD_MAP = {
@@ -221,7 +253,7 @@ export function proposeCapabilities(prompt) {
  * baseline. Runtime capabilities the user approves later, one prompt at
  * a time (LLMOS.caps.request), are added to the ceiling by the caller.
  */
-export function declaredCapabilities(code) {
+export function declaredCapabilities(code, mcpAllowlist = null) {
   if (typeof code !== 'string') return ['ui:window'];
   const match = code.match(/<!--\s*capabilities\s*:\s*(\[.*?\])\s*-->/) ||
     code.match(/^#\s*capabilities\s*:\s*(\[.*?\])/m);
@@ -230,7 +262,7 @@ export function declaredCapabilities(code) {
     try { declared = JSON.parse(match[1]); } catch { declared = []; }
   }
   if (!Array.isArray(declared)) declared = [];
-  return [...new Set(['ui:window', ...declared.filter(c => CAPABILITY_TYPES.includes(c))])];
+  return [...new Set(['ui:window', ...declared.filter(c => CAPABILITY_TYPES.includes(c) || isAllowlistedMcpCapability(c, mcpAllowlist))])];
 }
 
 /**
@@ -244,8 +276,13 @@ export function declaredCapabilities(code) {
  */
 export async function grantCapabilities(appId, capabilities, ceiling = null) {
   const allowed = ceiling ? new Set(['ui:window', ...ceiling]) : null;
-  const valid = [...new Set(capabilities)].filter(c =>
-    CAPABILITY_TYPES.includes(c) && (!allowed || allowed.has(c)));
+  const valid = [...new Set(capabilities)].filter(c => {
+    if (allowed && !allowed.has(c)) return false;
+    if (CAPABILITY_TYPES.includes(c)) return true;
+    // MCP caps additionally require a ceiling (declared or runtime-approved)
+    // and a live allowlist entry; a pattern match is never enough.
+    return !!allowed && isAllowlistedMcpCapability(c);
+  });
   // A new grant replaces the old one: tokens for permissions the user no
   // longer gives must stop working now, not when they expire.
   for (const old of appTokenMap.get(appId) || []) revokeToken(old);

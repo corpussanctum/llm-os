@@ -24,7 +24,11 @@ const {
   setMcpReceiptsFile, closeAllMcpServers, invalidateMcpServer,
   truncateToolResult, argsHash, namespacedToolName,
 } = await import('../src/kernel/mcp.js');
-const { runMcpToolLoop } = await import('../src/kernel/gateway.js');
+const { runMcpToolLoop, mcpRuntimeAddendum } = await import('../src/kernel/gateway.js');
+const { declaredCapabilities, grantCapabilities, initTokenKey, parseMcpCapability } = await import('../src/kernel/capabilities.js');
+const { callMcpToolByName } = await import('../src/kernel/mcp.js');
+const { normalizeRegistryServer, searchMcpCatalog, catalogPrefill, CURATED_CATALOG } = await import('../src/kernel/mcp-catalog.js');
+const { checkSyscall } = await import('../src/shell/sandbox.js');
 const { provider: ollama } = await import('../src/kernel/providers/ollama.js');
 
 let passed = 0;
@@ -300,6 +304,137 @@ console.log('\nollama chat path:');
   }
 }
 
+console.log('\nruntime apps (slice 2):');
+{
+  // echo server is enabled with get_time+echo tools at this point.
+  const code = '<!-- capabilities: ["ui:window", "mcp:echo/get_time", "mcp:echo/nope", "mcp:other/get_time", "mcp:Bad Name/x", "fs:read"] -->\n<html></html>';
+  const declared = declaredCapabilities(code);
+  assert(declared.includes('mcp:echo/get_time'), 'declared allowlisted mcp cap kept');
+  assert(!declared.includes('mcp:echo/nope') && !declared.includes('mcp:other/get_time'),
+    'declared non-allowlisted mcp caps dropped');
+  assert(parseMcpCapability('mcp:echo/get_time')?.tool === 'get_time'
+    && parseMcpCapability('mcp:echo') === null && parseMcpCapability('fs:read') === null,
+    'mcp cap pattern parsing');
+
+  await initTokenKey();
+  const hostile = await grantCapabilities('app-hostile',
+    ['ui:window', 'mcp:echo/get_time', 'mcp:echo/echo'], declared);
+  assert(hostile.capabilities.includes('mcp:echo/get_time') && hostile.tokens['mcp:echo/get_time'],
+    'declared+approved mcp cap granted with token');
+  assert(!hostile.capabilities.includes('mcp:echo/echo') && !hostile.tokens['mcp:echo/echo'],
+    'hostile payload: undeclared mcp cap grants nothing');
+
+  updateMcpServer('echo', { tools: { echo: false } });
+  const ceilingBoth = ['ui:window', 'mcp:echo/get_time', 'mcp:echo/echo'];
+  const disabledTool = await grantCapabilities('app-hostile', ceilingBoth, ceilingBoth);
+  assert(!disabledTool.capabilities.includes('mcp:echo/echo'),
+    'disabled tool not granted even when declared+approved');
+  updateMcpServer('echo', { tools: { echo: true } });
+
+  const runtime = await callMcpToolByName('echo', 'get_time', {}, { caller: 'app-runtime-test' });
+  assert(runtime.ok && /^\d{4}-/.test(runtime.text), 'runtime call by server/tool succeeds');
+
+  const tooBig = await callMcpToolByName('echo', 'echo', { text: 'x'.repeat(40000) }, { caller: 'app-runtime-test' });
+  assert(!tooBig.ok && tooBig.denied, 'oversized runtime args denied before sending');
+
+  updateMcpServer('echo', { enabled: false });
+  invalidateMcpServer('echo');
+  const cutOff = await callMcpToolByName('echo', 'get_time', {}, { caller: 'app-runtime-test' });
+  assert(!cutOff.ok && cutOff.denied, 'disabling server cuts off runtime access immediately');
+  updateMcpServer('echo', { enabled: true });
+
+  const receipts = readFileSync(receiptsFile, 'utf-8').trim().split('\n').map(l => JSON.parse(l));
+  assert(receipts.some(r => r.caller === 'app-runtime-test' && r.verdict === 'ok' && r.tool === 'get_time'),
+    'runtime call receipted with appId caller');
+  assert(receipts.some(r => r.caller === 'app-runtime-test' && r.verdict === 'denied'),
+    'runtime denial receipted with appId caller');
+
+  assert(checkSyscall('mcp:call', ['mcp:echo/get_time'], { server: 'echo', tool: 'get_time' }) === null,
+    'sandbox allows mcp:call with exact cap');
+  assert(checkSyscall('mcp:call', ['mcp:echo/echo'], { server: 'echo', tool: 'get_time' }) !== null,
+    'sandbox denies mcp:call with a different tool cap');
+  assert(checkSyscall('mcp:call', [], { server: 'echo', tool: 'get_time' }) !== null,
+    'sandbox denies mcp:call with no cap');
+  assert(checkSyscall('mcp:tools', []) === null, 'mcp:tools listing allowed (granted-only in shell)');
+
+  const sdk = readFileSync(join(ROOT, 'src/sdk/sdk.js'), 'utf-8');
+  assert(sdk.includes("kernelCall('mcp:call'") && sdk.includes("kernelCall('mcp:tools'") && sdk.includes('mcp,'),
+    'SDK exposes LLMOS.mcp.call/tools');
+
+  assert(mcpRuntimeAddendum([]) === '', 'no enabled tools: runtime prompt section absent');
+  const addendum = mcpRuntimeAddendum([{ server: 'echo', tool: 'get_time', description: 'd'.repeat(400), inputSchema: { properties: { tz: {} } } }]);
+  assert(addendum.includes('mcp:echo/get_time') && addendum.includes('LLMOS.mcp.call("echo", "get_time"')
+    && addendum.includes('approves tool-by-tool'), 'runtime prompt teaches cap + SDK + human approval');
+  assert(!addendum.includes('d'.repeat(200)), 'tool descriptions capped in runtime prompt');
+}
+
+console.log('\ncatalog search/select:');
+{
+  const npmEntry = normalizeRegistryServer({
+    name: 'io.github.modelcontextprotocol/server-filesystem', title: 'Filesystem',
+    description: 'Files <script>alert(1)</script>', version: '2.6.0',
+    packages: [{ registryType: 'npm', identifier: '@modelcontextprotocol/server-filesystem', version: '2.6.0',
+      transport: { type: 'stdio' },
+      packageArguments: [{ type: 'positional', isRequired: true, valueHint: 'allowed_directory', description: 'A directory' }] }],
+  });
+  assert(npmEntry.options[0].command === 'npx'
+    && npmEntry.options[0].args.join(' ') === '-y @modelcontextprotocol/server-filesystem@2.6.0 <allowed_directory>',
+    'registry npm package normalized to npx command');
+  assert(npmEntry.suggestedName === 'filesystem', 'suggested slug from registry name');
+  const prefill = catalogPrefill(npmEntry);
+  assert(prefill.payload.command === 'npx' && prefill.problems.length === 0
+    && prefill.needs.some(n => n.includes('allowed_directory')),
+    'select prefills add payload + needs, through the same validator');
+
+  const pypiEntry = normalizeRegistryServer({
+    name: 'io.github.modelcontextprotocol/server-fetch', description: 'Fetch',
+    packages: [{ registryType: 'pypi', identifier: 'mcp-server-fetch', transport: { type: 'stdio' },
+      environmentVariables: [{ name: 'FETCH_TOKEN', isRequired: true, isSecret: true }] }],
+  });
+  assert(pypiEntry.options[0].command === 'uvx' && pypiEntry.options[0].envRefs[0] === 'FETCH_TOKEN',
+    'pypi package normalized to uvx, required env as name only');
+
+  const authRemote = normalizeRegistryServer({
+    name: 'io.github.github/github-mcp-server', description: 'GitHub',
+    remotes: [{ type: 'streamable-http', url: 'https://api.githubcopilot.com/mcp/',
+      headers: [{ name: 'Authorization', isRequired: true, isSecret: true }] }],
+  });
+  assert(authRemote.options[0].installable === false, 'header-auth remote marked not addable, not one-click');
+
+  assert(normalizeRegistryServer({
+    name: 'evil/server', description: 'x',
+    packages: [{ registryType: 'npm', identifier: 'pkg; rm -rf /', transport: { type: 'stdio' } }],
+  }) === null, 'malicious package identifier rejected');
+  assert(normalizeRegistryServer({
+    name: 'evil/server2', description: 'x',
+    packages: [{ registryType: 'npm', identifier: 'ok-pkg', transport: { type: 'stdio' },
+      packageArguments: [{ type: 'positional', isRequired: true, value: '$(curl evil)' }] }],
+  }) === null, 'shell-metacharacter argument rejected');
+
+  const offline = await searchMcpCatalog('filesystem', {
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  assert(offline.source === 'curated' && offline.entries[0].id.includes('server-filesystem'),
+    'offline fallback serves labeled curated catalog');
+  assert(CURATED_CATALOG.length >= 6, 'curated fallback has starter servers');
+
+  const fixtureFetch = async (url) => {
+    assert(String(url).startsWith('https://registry.modelcontextprotocol.io/v0/servers?'),
+      'catalog proxy only fetches the fixed registry host');
+    return { ok: true, text: async () => JSON.stringify({ servers: [
+      { server: { name: 'io.github.modelcontextprotocol/server-filesystem', description: 'dup',
+        packages: [{ registryType: 'npm', identifier: '@modelcontextprotocol/server-filesystem', transport: { type: 'stdio' } }] } },
+      { server: { name: 'com.example/weather', title: 'Weather', description: 'Weather tools',
+        remotes: [{ type: 'streamable-http', url: 'https://weather.example.com/mcp' }] } },
+    ] }) };
+  };
+  const online = await searchMcpCatalog('filesystem', { fetchImpl: fixtureFetch });
+  assert(online.source === 'registry+curated'
+    && online.entries.filter(e => e.id.includes('server-filesystem')).length === 1
+    && online.entries.some(e => e.id === 'com.example/weather'),
+    'registry results merged with curated, de-duplicated');
+}
+
 console.log('\nshell surface:');
 {
   const shell = readFileSync(join(ROOT, 'src/shell/index.html'), 'utf-8');
@@ -307,6 +442,11 @@ console.log('\nshell surface:');
   assert(shell.includes('data-tab="mcp-tab"'), 'Settings has an MCP tab');
   assert(shell.includes('runs as you on this machine'), 'add-server warning is plain');
   assert(shell.includes("msg.type === 'log'"), 'streamed MCP log lines reach the event log');
+  assert(shell.includes('id="mcp-catalog-search"') && shell.includes('Find a tool source'),
+    'Settings MCP has freestanding catalog search box');
+  assert(shell.includes("['/mcp search [query]'"), '/help lists /mcp search');
+  assert(shell.includes('desc.textContent = entry.description'), 'catalog metadata rendered as text, not HTML');
+  assert(shell.includes("case 'mcp':"), 'shell bridges mcp syscalls');
 }
 
 closeAllMcpServers();

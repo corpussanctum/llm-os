@@ -112,7 +112,7 @@ assert(checkSyscall('os:open', []) !== null && checkSyscall('os:open', ['fs:read
 assert(checkSyscall('__proto__', ['ui:window']) !== null, 'prototype keys are unknown calls');
 assert(checkSyscall('kernel:shutdown', ['ui:window']) !== null, 'unknown call rejected');
 const known = new Set(listCapabilityTypes());
-assert(Object.values(SYSCALL_CAPS).filter(Boolean).every(c => known.has(c)), 'every syscall capability is a grantable capability type');
+assert(Object.values(SYSCALL_CAPS).filter(Boolean).every(c => known.has(c) || c === 'mcp:*'), 'every syscall capability is grantable (mcp:* is the dynamic per-tool pattern)');
 
 // --- Gateway helpers ---
 console.log('\ngateway helpers:');

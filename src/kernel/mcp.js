@@ -39,6 +39,7 @@ export const MAX_EXPOSED_TOOLS = 32;
 export const MAX_TOOL_DESCRIPTION = 500;
 export const MAX_TOOL_RESULT_CHARS = 8000;
 export const TOOL_CALL_TIMEOUT_MS = 30000;
+export const MAX_TOOL_ARGS_CHARS = 32768;
 const DISCOVERY_TIMEOUT_MS = 10000;
 
 // name -> { client, tools: [{name, description, inputSchema}], status, error, defKey }
@@ -242,6 +243,41 @@ export function truncateToolResult(text, max = MAX_TOOL_RESULT_CHARS) {
     text: s.slice(0, max) + `\n[tool result truncated at ${max} of ${s.length} characters]`,
     truncated: true,
   };
+}
+
+/**
+ * Runtime-app call by exact server/tool. Same allowlist re-check and
+ * receipts as generation calls; caller is the appId. Args are size-capped
+ * before anything is sent to the server.
+ */
+export async function callMcpToolByName(server, tool, args, { caller = 'runtime', onEvent } = {}) {
+  const start = Date.now();
+  let argsChars = 0;
+  try { argsChars = JSON.stringify(args ?? {}).length; } catch { argsChars = Infinity; }
+  if (!args || typeof args !== 'object' || Array.isArray(args) || argsChars > MAX_TOOL_ARGS_CHARS) {
+    const reason = argsChars > MAX_TOOL_ARGS_CHARS
+      ? `tool arguments exceed ${MAX_TOOL_ARGS_CHARS} characters`
+      : 'tool arguments must be an object';
+    recordMcpReceipt({
+      type: 'tool-call', caller, server: String(server || '').slice(0, 80) || null,
+      tool: String(tool || '').slice(0, 128), argsHash: argsHash(args),
+      resultBytes: 0, durationMs: Date.now() - start, verdict: 'denied', reason,
+    });
+    return { ok: false, text: `Error: ${reason}.`, server: null, tool: null, denied: true, reason };
+  }
+  const exposed = await getEnabledMcpTools();
+  const target = exposed.find((t) => t.server === server && t.tool === tool);
+  if (!target) {
+    const reason = `tool "${String(server).slice(0, 40)}/${String(tool).slice(0, 80)}" is not on the enabled MCP allowlist`;
+    recordMcpReceipt({
+      type: 'tool-call', caller, server: String(server || '').slice(0, 80) || null,
+      tool: String(tool || '').slice(0, 128), argsHash: argsHash(args),
+      resultBytes: 0, durationMs: Date.now() - start, verdict: 'denied', reason,
+    });
+    onEvent?.(`MCP tool denied: ${server}/${tool} (not on the enabled allowlist)`);
+    return { ok: false, text: `Error: ${reason}.`, server: null, tool: null, denied: true, reason };
+  }
+  return callMcpTool(target.namespaced, args, { caller, onEvent });
 }
 
 /**

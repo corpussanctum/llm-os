@@ -231,6 +231,17 @@
     },
   };
 
+  // MCP namespace — tools from servers the user enabled, one declared
+  // capability per tool (mcp:<server>/<tool>), approved by the user.
+  const mcp = {
+    async call(server, tool, args = {}) {
+      return kernelCall('mcp:call', { server: String(server), tool: String(tool), args }, 60000);
+    },
+    async tools() {
+      return kernelCall('mcp:tools', {});
+    },
+  };
+
   // Clipboard namespace
   const clipboard = {
     write(text) { return kernelCall('clipboard:write', { text: String(text) }); },
@@ -288,5 +299,5 @@
   };
 
   // Expose as global
-  window.LLMOS = Object.freeze({ ui, storage, fs, net, ai, clipboard, os, ipc, timer, caps, version: 2 });
+  window.LLMOS = Object.freeze({ ui, storage, fs, net, ai, mcp, clipboard, os, ipc, timer, caps, version: 2 });
 })();

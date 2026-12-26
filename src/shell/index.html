@@ -1464,8 +1464,26 @@
 
       <!-- MCP Tab -->
       <div class="settings-tab-content" id="mcp-tab">
+        <div style="border:1px solid var(--accent, #6c63ff);border-radius:8px;padding:12px;margin-bottom:14px;">
+          <h3 style="margin:0 0 4px;color:var(--text-primary);font-size:15px;">Find a tool source</h3>
+          <p class="settings-desc" style="margin:0 0 8px;">
+            Search known MCP servers and pick one — no need to know the install
+            command. Selecting only fills in the form for your approval;
+            nothing is installed or enabled until you confirm.
+          </p>
+          <div style="display:flex;gap:8px;">
+            <input id="mcp-catalog-search" type="search" autocomplete="off"
+              placeholder="Search — try “filesystem”, “fetch”, “github”, “memory”…"
+              aria-label="Search MCP servers"
+              style="flex:1;background:var(--bg-tertiary, #1a1a2e);border:1px solid var(--border, #2a2a4a);border-radius:4px;padding:8px 10px;color:var(--text-primary, #e0e0f0);font-size:13px;">
+            <button id="mcp-catalog-btn">Search</button>
+          </div>
+          <p class="settings-desc" id="mcp-catalog-status" role="status" style="margin:8px 0 0;"></p>
+          <div id="mcp-catalog-results" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;"></div>
+        </div>
         <p class="settings-desc">
-          MCP tool sources the generation model may call while writing apps.
+          MCP tool sources the generation model may call while writing apps,
+          and that apps may call at runtime with your per-tool approval.
           Only enabled servers and tools are exposed; every call is receipted.
           Same setting as <code>/mcp</code> in the prompt.
         </p>
@@ -2164,8 +2182,16 @@ const CAP_DESCRIPTIONS = {
   'clipboard:rw': 'read and write the clipboard',
   'ipc:bus': 'exchange messages with other apps',
 };
-// Capabilities that can leak or destroy user data — never granted silently
+// Capabilities that can leak or destroy user data — never granted silently.
+// Every mcp:<server>/<tool> cap is sensitive: it runs a tool the user enabled.
 const SENSITIVE_CAPS = ['fs:read', 'fs:write', 'network:http', 'ai:generate', 'clipboard:rw', 'ipc:bus'];
+const isSensitiveCap = (cap) => SENSITIVE_CAPS.includes(cap) || String(cap).startsWith('mcp:');
+function capDescription(cap) {
+  if (CAP_DESCRIPTIONS[cap]) return CAP_DESCRIPTIONS[cap];
+  const m = String(cap).match(/^mcp:([^/]+)\/(.+)$/);
+  if (m) return `call the MCP tool ${m[1]}/${m[2]}`;
+  return null;
+}
 
 async function grantTokens(appId, capabilities, code = null, runtimeApproved = []) {
   try {
@@ -2224,7 +2250,7 @@ async function launchRegistryApp(app, args = {}) {
     prompt: app.prompt, hash: app.hash, args,
   }).then(appId => { log(`Launched "${app.title}" (${app.hash}) as ${appId}`, 'ok'); return appId; });
 
-  if (!caps.some(c => SENSITIVE_CAPS.includes(c))) return start(caps);
+  if (!caps.some(c => isSensitiveCap(c))) return start(caps);
 
   // Re-analyze and ask: registry apps may come from the community
   const analysis = await fetch('/api/analyze', {
@@ -2420,6 +2446,18 @@ async function handleSyscall(appId, type, payload, app) {
       return kernelSyscall('/api/net', { appId, token: app.tokens['network:http'], url: payload.url, method: payload.method, headers: payload.headers, body: payload.body });
     case 'ai':
       return kernelSyscall('/api/ai', { appId, token: app.tokens['ai:generate'], prompt: payload.prompt, system: payload.system, maxTokens: payload.maxTokens });
+    case 'mcp': {
+      if (op === 'tools') {
+        return app.capabilities
+          .map(c => c.match(/^mcp:([^/]+)\/(.+)$/))
+          .filter(Boolean)
+          .map(m => ({ server: m[1], tool: m[2], capability: `mcp:${m[1]}/${m[2]}` }));
+      }
+      const cap = `mcp:${payload.server}/${payload.tool}`;
+      return kernelSyscall('/api/mcp', {
+        appId, token: app.tokens[cap], server: payload.server, tool: payload.tool, args: payload.args || {},
+      });
+    }
     case 'clipboard':
       if (op === 'write') { await navigator.clipboard.writeText(String(payload.text ?? '')); return true; }
       return navigator.clipboard.readText();
@@ -2493,18 +2531,25 @@ const capDenied = new Set(); // `${appId} ${cap}` — denied once, not asked aga
 async function requestCapability(appId, capability) {
   const info = openIframeApps.get(appId);
   const app = sandboxMgr.getApp(appId);
-  if (!info || !app || !CAP_DESCRIPTIONS[capability]) return false;
+  if (!info || !app || !capDescription(capability)) return false;
   if (app.capabilities.includes(capability)) return true;
   const key = `${appId} ${capability}`;
   if (capDenied.has(key)) return false;
   const ok = await shellAsk({
     title: `Permission: ${capability}`,
-    message: `"${String(info.title).slice(0, 60)}" (${appId}) wants to ${CAP_DESCRIPTIONS[capability]}.`,
+    message: `"${String(info.title).slice(0, 60)}" (${appId}) wants to ${capDescription(capability)}.`,
     owner: appId,
   });
   if (!ok) { capDenied.add(key); return false; }
   const approved = [...app.capabilities, capability];
-  app.tokens = await grantTokens(appId, approved, null, approved); // user just approved this cap explicitly
+  const tokens = await grantTokens(appId, approved, null, approved); // user just approved this cap explicitly
+  if (!tokens[capability]) {
+    // e.g. an mcp: cap whose server/tool is not on the enabled allowlist:
+    // the server will not sign it, so the grant did not happen.
+    log(`${info.title}: ${capability} was not granted (not on the enabled allowlist)`, 'warn');
+    return false;
+  }
+  app.tokens = tokens;
   app.capabilities = approved;
   info.capabilities = approved;
   info.runtimeCaps = [...new Set([...(info.runtimeCaps || []), capability])];
@@ -2999,6 +3044,7 @@ const SLASH_COMMANDS = [
   ['/mcp add <name> <command...|url>', 'Add an MCP server (asks before installing)'],
   ['/mcp remove|enable|disable <name>', 'Remove or toggle an MCP server'],
   ['/mcp tools <name>', 'Enable/disable individual MCP tools'],
+  ['/mcp search [query]', 'Search known MCP servers and pick one (Settings → MCP)'],
   ['/help', 'List these slash commands'],
 ];
 
@@ -3234,8 +3280,12 @@ function mcpTokenize(text) {
   return tokens;
 }
 
-/** Confirmation dialog: the exact command/URL being approved, plainly. */
-function mcpConfirmAdd(payload) {
+/** Confirmation dialog: the exact command/URL being approved, plainly.
+ * With meta.editable (catalog selection), name/command/env fields are
+ * prefilled and editable, and the edited payload is returned. Selecting a
+ * catalog entry never adds anything by itself — this confirmation, then
+ * the same server-side validation as a manual add, is the only path. */
+function mcpConfirmAdd(payload, meta = {}) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay';
@@ -3246,11 +3296,55 @@ function mcpConfirmAdd(payload) {
     const warn = document.createElement('p');
     warn.className = 'evolve-hint';
     warn.textContent = payload.url
-      ? 'The generation model will be able to call this server\'s tools while writing apps. Every call is receipted; you can disable or remove it any time with /mcp.'
-      : 'This installs code that runs as you on this machine whenever its tools are used. Only add servers you trust. The generation model will be able to call its tools while writing apps; every call is receipted, and you can disable or remove it any time with /mcp.';
-    const code = document.createElement('code');
-    code.textContent = payload.url || [payload.command, ...(payload.args || [])].join(' ');
-    code.style.cssText = 'display:block;padding:8px;margin:8px 0;word-break:break-all;';
+      ? 'The generation model, and apps you approve tool-by-tool, will be able to call this server\'s tools. Every call is receipted; you can disable or remove it any time with /mcp.'
+      : 'This installs code that runs as you on this machine whenever its tools are used. Only add servers you trust. The generation model, and apps you approve tool-by-tool, will be able to call its tools; every call is receipted, and you can disable or remove it any time with /mcp.';
+    modal.append(h, warn);
+    if (meta.warning) {
+      const w = document.createElement('p');
+      w.className = 'evolve-hint';
+      w.textContent = meta.warning;
+      modal.append(w);
+    }
+    for (const need of meta.needs || []) {
+      const n = document.createElement('p');
+      n.className = 'evolve-hint';
+      n.textContent = need;
+      modal.append(n);
+    }
+    if ((payload.envRefs || []).length) {
+      const n = document.createElement('p');
+      n.className = 'evolve-hint';
+      n.textContent = `Needs these set in the server .env file (names only here — never type secret values into LLM OS): ${payload.envRefs.join(', ')}`;
+      modal.append(n);
+    }
+    let nameInput = null, targetInput = null, envInput = null;
+    if (meta.editable) {
+      const mk = (label, value) => {
+        const wrap = document.createElement('label');
+        wrap.style.cssText = 'display:block;font-size:12px;margin:8px 0;';
+        wrap.textContent = label;
+        const input = document.createElement('input');
+        input.value = value;
+        input.autocomplete = 'off';
+        input.style.cssText = 'display:block;width:100%;margin-top:4px;background:var(--bg-tertiary, #1a1a2e);border:1px solid var(--border, #2a2a4a);border-radius:4px;padding:6px 10px;color:var(--text-primary, #e0e0f0);font-size:12px;box-sizing:border-box;';
+        wrap.append(input);
+        modal.append(wrap);
+        return input;
+      };
+      nameInput = mk('Name', payload.name);
+      targetInput = mk(payload.url ? 'Server URL' : 'Exact command that will run',
+        payload.url || [payload.command, ...(payload.args || [])].join(' '));
+      envInput = mk('Env var names (comma-separated, optional)', (payload.envRefs || []).join(', '));
+    } else {
+      const code = document.createElement('code');
+      code.textContent = payload.url || [payload.command, ...(payload.args || [])].join(' ');
+      code.style.cssText = 'display:block;padding:8px;margin:8px 0;word-break:break-all;';
+      modal.append(code);
+    }
+    const errLine = document.createElement('p');
+    errLine.className = 'evolve-hint';
+    errLine.style.color = 'var(--danger, #ff5c7a)';
+    modal.append(errLine);
     const row = document.createElement('div');
     row.className = 'btn-row';
     const cancel = document.createElement('button');
@@ -3260,19 +3354,39 @@ function mcpConfirmAdd(payload) {
     go.className = 'btn-approve';
     go.textContent = 'Add server';
     row.append(cancel, go);
-    modal.append(h, warn, code, row);
+    modal.append(row);
     overlay.appendChild(modal);
     document.body.appendChild(overlay);
     const done = (v) => { overlay.remove(); resolve(v); };
     cancel.onclick = () => done(false);
-    go.onclick = () => done(true);
+    go.onclick = () => {
+      if (!meta.editable) return done(true);
+      const target = targetInput.value.trim();
+      if (!nameInput.value.trim() || !target) { errLine.textContent = 'Name and command/URL are required.'; return; }
+      if (/<[^>]+>/.test(target)) { errLine.textContent = 'Replace the <placeholder> in the command with a real value first.'; targetInput.focus(); return; }
+      const edited = {
+        name: nameInput.value.trim(),
+        envRefs: envInput.value.split(',').map((x) => x.trim()).filter(Boolean),
+        allowPrivate: payload.allowPrivate === true,
+      };
+      if (/^https?:\/\//i.test(target)) edited.url = target;
+      else {
+        const tokens = mcpTokenize(target);
+        edited.command = tokens[0];
+        edited.args = tokens.slice(1);
+      }
+      done(edited);
+    };
     overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done(false); });
-    go.focus();
+    overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') done(false); });
+    (targetInput || go).focus();
   });
 }
 
-async function mcpAdd(payload, source) {
-  if (!(await mcpConfirmAdd(payload))) { log('MCP: add cancelled', 'info'); return null; }
+async function mcpAdd(payload, source, meta = {}) {
+  const confirmed = await mcpConfirmAdd(payload, meta);
+  if (!confirmed) { log('MCP: add cancelled', 'info'); return null; }
+  if (meta.editable) payload = confirmed;
   const data = await mcpFetch('/api/mcp-servers', {
     method: 'POST',
     body: JSON.stringify({ ...payload, source }),
@@ -3376,17 +3490,140 @@ async function mcpCommand(arg) {
       log(`MCP ${mcpStatusLine(data.server)} (source: slash)`, 'ok');
       return;
     }
+    if (sub === 'search') return openMcpCatalog(tokens.slice(1).join(' '));
     if (sub === 'tools') return await mcpToolsCommand(tokens[1]);
-    log('Usage: /mcp [list] | /mcp add <name> <command...|url> | /mcp remove|enable|disable <name> | /mcp tools <name>', 'warn');
+    log('Usage: /mcp [list] | /mcp search [query] | /mcp add <name> <command...|url> | /mcp remove|enable|disable <name> | /mcp tools <name>', 'warn');
   } catch (err) {
     log(`MCP: ${err.message}`, 'error');
   }
+}
+
+// --- MCP catalog search/select (Settings → MCP, /mcp search) ---
+// Metadata is untrusted: everything renders via textContent. Selecting an
+// entry only prefills the confirmation dialog — nothing is added, enabled,
+// or downloaded until the human confirms the exact command/URL.
+let mcpCatalogSeq = 0;
+let mcpCatalogLoaded = false;
+
+async function mcpCatalogSearch(query) {
+  const status = document.getElementById('mcp-catalog-status');
+  const results = document.getElementById('mcp-catalog-results');
+  if (!status || !results) return;
+  const seq = ++mcpCatalogSeq;
+  status.textContent = 'Searching…';
+  try {
+    const data = await mcpFetch(`/api/mcp-catalog?q=${encodeURIComponent(query || '')}`);
+    if (seq !== mcpCatalogSeq) return; // a newer search superseded this one
+    mcpCatalogLoaded = true;
+    const sourceLabel = data.source === 'curated'
+      ? 'Showing the built-in starter list (the online registry could not be reached).'
+      : 'From the official MCP Registry, plus starter picks first.';
+    status.textContent = data.entries.length
+      ? `${data.entries.length} result(s). ${sourceLabel}`
+      : `No servers matched. ${sourceLabel}`;
+    results.replaceChildren();
+    for (const entry of data.entries) results.append(mcpCatalogCard(entry));
+  } catch (err) {
+    if (seq !== mcpCatalogSeq) return;
+    status.textContent = `Search failed: ${err.message}`;
+    results.replaceChildren();
+  }
+}
+
+function mcpCatalogCard(entry) {
+  const card = document.createElement('div');
+  card.style.cssText = 'border:1px solid var(--border, #2a2a4a);border-radius:6px;padding:8px 10px;';
+  const title = document.createElement('div');
+  title.style.cssText = 'font-size:13px;font-weight:600;';
+  title.textContent = entry.title + (entry.version ? ` · v${entry.version}` : '');
+  const desc = document.createElement('p');
+  desc.className = 'settings-desc';
+  desc.style.margin = '2px 0';
+  desc.textContent = entry.description || entry.id;
+  const meta = document.createElement('p');
+  meta.className = 'settings-desc';
+  meta.style.margin = '2px 0';
+  const transports = [...new Set(entry.options.map(o => o.transport === 'http' ? 'remote (HTTP)' : 'runs on this machine'))];
+  meta.textContent = `${entry.id} · ${transports.join(' / ')}${entry.source === 'curated' ? ' · starter pick' : ''}`;
+  card.append(title, desc, meta);
+
+  let optionSelect = null;
+  if (entry.options.length > 1) {
+    optionSelect = document.createElement('select');
+    optionSelect.setAttribute('aria-label', `Install option for ${entry.title}`);
+    optionSelect.style.cssText = 'display:block;margin:6px 0;max-width:100%;';
+    entry.options.forEach((o, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = o.transport === 'http' ? o.url : [o.command, ...(o.args || [])].join(' ');
+      optionSelect.append(opt);
+    });
+    card.append(optionSelect);
+  }
+  const needsLine = document.createElement('p');
+  needsLine.className = 'settings-desc';
+  needsLine.style.margin = '2px 0';
+  const showNeeds = () => {
+    const o = entry.options[optionSelect ? Number(optionSelect.value) : 0];
+    needsLine.textContent = [...(o.needs || []), o.warning].filter(Boolean).join(' ');
+  };
+  if (optionSelect) optionSelect.onchange = showNeeds;
+  showNeeds();
+  card.append(needsLine);
+
+  const select = document.createElement('button');
+  select.textContent = 'Select…';
+  select.onclick = async () => {
+    const option = entry.options[optionSelect ? Number(optionSelect.value) : 0];
+    if (!option.installable) { log(`MCP catalog: ${entry.title} cannot be added yet — ${(option.needs || []).join(' ')}`, 'warn'); return; }
+    const payload = {
+      name: entry.suggestedName,
+      envRefs: option.envRefs || [],
+      ...(option.transport === 'http' ? { url: option.url } : { command: option.command, args: [...(option.args || [])] }),
+    };
+    // Prefill the manual fields too, so the choice is visible/editable there.
+    document.getElementById('mcp-add-name').value = payload.name;
+    document.getElementById('mcp-add-target').value = payload.url || [payload.command, ...payload.args].join(' ');
+    document.getElementById('mcp-add-env').value = payload.envRefs.join(', ');
+    if (await mcpAdd(payload, 'settings', { editable: true, needs: option.needs || [], warning: option.warning })) {
+      loadMcpSettings();
+    }
+  };
+  const firstInstallable = entry.options.findIndex(o => o.installable);
+  if (firstInstallable === -1) {
+    select.disabled = true;
+    select.textContent = 'Not addable yet';
+  } else if (optionSelect) {
+    optionSelect.value = String(firstInstallable);
+    showNeeds();
+  }
+  card.append(select);
+  return card;
+}
+
+let mcpCatalogTimer = null;
+function mcpCatalogSearchDebounced() {
+  clearTimeout(mcpCatalogTimer);
+  mcpCatalogTimer = setTimeout(() => {
+    mcpCatalogSearch(document.getElementById('mcp-catalog-search')?.value || '');
+  }, 300);
+}
+
+function openMcpCatalog(query = '') {
+  openSettings();
+  document.querySelectorAll('.settings-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === 'mcp-tab'));
+  document.querySelectorAll('.settings-tab-content').forEach(c => c.classList.toggle('active', c.id === 'mcp-tab'));
+  loadMcpSettings();
+  const input = document.getElementById('mcp-catalog-search');
+  if (input) { input.value = query; input.focus(); }
+  mcpCatalogSearch(query);
 }
 
 // Settings → MCP: the same allowlist, by pointing and clicking.
 async function loadMcpSettings() {
   const list = document.getElementById('mcp-list');
   if (!list) return;
+  if (!mcpCatalogLoaded) mcpCatalogSearch(document.getElementById('mcp-catalog-search')?.value || '');
   try {
     const servers = await mcpList();
     list.replaceChildren();
@@ -3887,10 +4124,22 @@ function showCapabilityModal(prompt, genData, analysis, onApprove = null, option
     cb.id = `cap-${cap}`;
     const label = document.createElement('label');
     label.htmlFor = `cap-${cap}`;
-    label.textContent = CAP_DESCRIPTIONS[cap] ? `${cap} — ${CAP_DESCRIPTIONS[cap]}` : cap;
-    if (SENSITIVE_CAPS.includes(cap)) label.classList.add('cap-sensitive');
+    label.textContent = capDescription(cap) ? `${cap} — ${capDescription(cap)}` : cap;
+    label.dataset.cap = cap;
+    if (isSensitiveCap(cap)) label.classList.add('cap-sensitive');
     li.append(cb, label);
     modalCaps.appendChild(li);
+  }
+
+  // Enrich mcp: labels with the tool's own description, when known.
+  if (genData.capabilities.some(c => String(c).startsWith('mcp:'))) {
+    mcpList().then((servers) => {
+      for (const label of modalCaps.querySelectorAll('label[data-cap^="mcp:"]')) {
+        const m = label.dataset.cap.match(/^mcp:([^/]+)\/(.+)$/);
+        const tool = servers.find(sv => sv.name === m?.[1])?.tools?.find(t => t.name === m?.[2]);
+        if (tool?.description) label.textContent = `${label.dataset.cap} — call ${m[1]}/${m[2]}: ${tool.description}`;
+      }
+    }).catch(() => {});
   }
 
   // A second request while one is open would otherwise stack click handlers
@@ -4658,6 +4907,13 @@ document.getElementById('model-reset').addEventListener('click', async () => {
   } catch (err) { log(`Model: ${err.message}`, 'error'); }
 });
 document.getElementById('mcp-add-btn').addEventListener('click', mcpSettingsAdd);
+document.getElementById('mcp-catalog-search').addEventListener('input', mcpCatalogSearchDebounced);
+document.getElementById('mcp-catalog-search').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); mcpCatalogSearch(e.target.value); }
+});
+document.getElementById('mcp-catalog-btn').addEventListener('click', () => {
+  mcpCatalogSearch(document.getElementById('mcp-catalog-search').value);
+});
 settingsBtn.addEventListener('click', openSettings);
 settingsClose.addEventListener('click', closeSettings);
 settingsOverlay.addEventListener('click', (e) => {
