@@ -131,14 +131,22 @@ export async function launchContainer(appId, imageName, capabilities = [], conta
     HostConfig: {
       PortBindings: portBindings,
       Binds: binds,
-      Memory: 512 * 1024 * 1024,
-      MemorySwap: 512 * 1024 * 1024,  // no swap
-      NanoCpus: 1_000_000_000,
-      PidsLimit: 64,
+      Memory: (containerConfig.memoryMb || 512) * 1024 * 1024,
+      MemorySwap: (containerConfig.memoryMb || 512) * 1024 * 1024,  // no swap
+      NanoCpus: (containerConfig.cpus || 1) * 1_000_000_000,
+      PidsLimit: containerConfig.pidsLimit || 64,
+      ShmSize: (containerConfig.shmMb || 64) * 1024 * 1024,
       ReadonlyRootfs: false,
       NetworkMode: hasNetwork ? 'bridge' : 'none',
       CapDrop: ['ALL'],
-      SecurityOpt: ['no-new-privileges'],
+      // SETUID/SETGID: supervisord-style entrypoints drop root to an app user.
+      CapAdd: ['SETUID', 'SETGID'],
+      // No no-new-privileges: snap dockerd AppArmor profile cannot transition
+      // to docker-default under no_new_privs (kernel: apparmor DENIED exec
+      // info="no new privs" profile="snap.docker.dockerd"), so PID 1 exec
+      // fails with EPERM for every process app. CapDrop ALL + docker-default
+      // AppArmor + seccomp remain. Revisit if Docker moves off snap.
+      SecurityOpt: [],
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
       Ulimits: [
         { Name: 'nofile', Soft: 1024, Hard: 2048 },

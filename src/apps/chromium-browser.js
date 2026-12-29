@@ -29,11 +29,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
     && rm -rf /var/lib/apt/lists/*
 
 # Install KasmVNC — single binary replaces xvfb + x11vnc + novnc + websockify
-RUN wget -q "https://github.com/kasmtech/KasmVNC/releases/download/v1.4.0/kasmvncserver_bookworm_1.4.0_amd64.deb" \\
+RUN wget -q "https://github.com/kasmtech/KasmVNC/releases/download/v1.5.0/kasmvncserver_bookworm_1.5.0_$(dpkg --print-architecture).deb" \\
     -O /tmp/kasmvnc.deb \\
-    && dpkg -i /tmp/kasmvnc.deb || true \\
-    && apt-get update && apt-get install -y -f --no-install-recommends \\
-    && rm /tmp/kasmvnc.deb && rm -rf /var/lib/apt/lists/*
+    && (dpkg -i /tmp/kasmvnc.deb || apt-get update && apt-get install -y -f --no-install-recommends) \\
+    && rm /tmp/kasmvnc.deb && rm -rf /var/lib/apt/lists/* \\
+    && command -v Xvnc
 
 # Non-root user
 RUN groupadd -r browser && useradd -r -g browser -m -s /bin/bash browser
@@ -56,6 +56,10 @@ EXPOSE 3001
 ENTRYPOINT ["/entrypoint.sh"]`,
   containerConfig: {
     port: 3001,
+    memoryMb: 2048,
+    pidsLimit: 256,
+    cpus: 2,
+    shmMb: 512,
     title: 'Web Browser',
     env: [],
     contextFiles: {
@@ -65,6 +69,8 @@ ENTRYPOINT ["/entrypoint.sh"]`,
   websocket_port: 3001
   ssl:
     require_ssl: false
+  udp:
+    public_ip: 127.0.0.1
 desktop:
   resolution:
     width: 1280
@@ -87,7 +93,7 @@ logfile=/dev/stdout
 logfile_maxbytes=0
 
 [program:kasmvnc]
-command=Xvnc :1 -geometry 1280x900 -depth 24 -websocketPort 3001 -interface 0.0.0.0 -httpd /usr/share/kasmvnc/www -disableBasicAuth -SecurityTypes None -AlwaysShared -ac
+command=Xvnc :1 -geometry 1280x900 -depth 24 -websocketPort 3001 -interface 0.0.0.0 -httpd /usr/share/kasmvnc/www -disableBasicAuth -SecurityTypes None -AlwaysShared -ac -publicIP 127.0.0.1
 autorestart=true
 priority=10
 user=browser
@@ -110,8 +116,8 @@ mkdir -p /run/dbus
 dbus-daemon --system --fork 2>/dev/null || true
 
 # Fix permissions
-chown -R browser:browser /home/browser
-chmod 1777 /tmp/.X11-unix
+chown -R browser:browser /home/browser 2>/dev/null || true
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
 echo "Web Browser (KasmVNC) starting on http://0.0.0.0:3001"
 exec /usr/bin/supervisord -c /etc/supervisor/conf.d/browser.conf
