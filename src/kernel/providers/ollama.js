@@ -4,6 +4,58 @@
 
 import { TruncatedOutputError } from './errors.js';
 
+// Thinking models (flint, qwen3.8) spend the SAME num_predict budget on
+// reasoning tokens as on the answer: flint used ~4,600 thinking tokens to
+// emit ~500 tokens of tally-counter code, and a bigger ask burned all
+// 16,384 before finishing the app. When a generation-scale request
+// truncates, retry once with thinking off — the budget then goes to code.
+// Small explicit budgets (theme/desktop/display JSON, app ai:complete)
+// retry once with thinking off at the SAME budget: Dec 28, 2026 a theme/
+// desktop request on qwen4:35b-a3b and muse-glimmer-1.5:30b burned all
+// 2,000 tokens thinking and never emitted the JSON. The caller's budget
+// still caps the answer; thinking just stops eating it.
+export const TRUNCATION_RETRY_MIN_TOKENS = 8192;
+
+export function truncationMessage(model, budget, thinkingChars = 0, retried = false) {
+  const thinking = thinkingChars > 0
+    ? ` Reasoning tokens count against that limit (about ${thinkingChars} characters of thinking in this attempt).`
+    : '';
+  const retry = retried ? ' Retrying with thinking off also hit the limit.' : '';
+  return `Ollama model "${model}" hit the ${budget}-token output limit before finishing.${thinking}${retry} Try a simpler request, or switch models with /model (for example /model qwen3.8:27b).`;
+}
+
+async function withThinkingRetry(run, providerConfig, options) {
+  try {
+    return await run(options);
+  } catch (err) {
+    const budget = options.maxTokens ?? 16384;
+    if (err.name !== 'TruncatedOutputError' || options.think === false) throw err;
+    options.onReset?.(); // discard partial code already streamed
+    // Thinking off frees the budget for code, but verbose models can still
+    // out-write 16k of HTML; the retry also doubles the output budget
+    // (both local models have 256k context; num_ctx grows to fit).
+    const retryBudget = budget >= TRUNCATION_RETRY_MIN_TOKENS
+      ? Math.min(budget * 2, 32768) : budget;
+    options.onEvent?.(`Output truncated at ${budget} tokens (thinking counts against the limit); retrying ${providerConfig.model} with thinking off and a ${retryBudget}-token budget`);
+    try {
+      return await run({ ...options, think: false, maxTokens: retryBudget,
+        numCtx: Math.max(options.numCtx ?? 32768, retryBudget + 8192) });
+    } catch (retryErr) {
+      if (retryErr.name === 'TruncatedOutputError') {
+        throw new TruncatedOutputError(retryErr.partial,
+          truncationMessage(providerConfig.model, retryBudget, retryErr.thinkingChars || 0, true));
+      }
+      throw retryErr;
+    }
+  }
+}
+
+function truncated(model, budget, partial, thinkingChars) {
+  const err = new TruncatedOutputError(partial, truncationMessage(model, budget, thinkingChars));
+  err.thinkingChars = thinkingChars;
+  return err;
+}
+
 export const provider = {
   name: 'ollama',
 
@@ -23,6 +75,10 @@ export const provider = {
   },
 
   async generate(messages, providerConfig, options = {}) {
+    return withThinkingRetry((opts) => provider.generateOnce(messages, providerConfig, opts), providerConfig, options);
+  },
+
+  async generateOnce(messages, providerConfig, options = {}) {
     // Ollama uses a single prompt string, not messages array
     const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
     const turns = messages.filter(m => m.role !== 'system');
@@ -41,6 +97,7 @@ export const provider = {
         body: JSON.stringify({
           model: providerConfig.model,
           prompt,
+          ...(options.think !== undefined ? { think: options.think } : {}),
           // Stream only when someone is watching (live generation view)
           stream: !!options.onText,
           options: {
@@ -71,7 +128,7 @@ export const provider = {
     if (options.onText) {
       // NDJSON: one {response, done, done_reason} object per line
       const decoder = new TextDecoder();
-      let buf = '', text = '';
+      let buf = '', text = '', thinkingChars = 0;
       data = {};
       for await (const chunk of res.body) {
         buf += decoder.decode(chunk, { stream: true });
@@ -82,6 +139,7 @@ export const provider = {
           if (!lineStr) continue;
           const part = JSON.parse(lineStr);
           if (part.error) throw new Error(`Ollama error: ${part.error}`);
+          if (part.thinking) thinkingChars += part.thinking.length;
           if (part.response) {
             text += part.response;
             options.onText(part.response, text.length);
@@ -90,6 +148,7 @@ export const provider = {
         }
       }
       data.response = text;
+      data.thinkingChars = thinkingChars;
     } else {
       data = await res.json();
     }
@@ -97,7 +156,8 @@ export const provider = {
       options.onUsage?.({ inputTokens: data.prompt_eval_count || 0, outputTokens: data.eval_count || 0 });
     }
     if (data.done_reason === 'length') {
-      throw new TruncatedOutputError(data.response, `Ollama output truncated at ${options.maxTokens ?? 16384} tokens — try a larger model or simpler request`);
+      throw truncated(providerConfig.model, options.maxTokens ?? 16384, data.response,
+        data.thinkingChars ?? (data.thinking?.length || 0));
     }
     return data.response;
   },
@@ -109,6 +169,10 @@ export const provider = {
    * round is live in the shell exactly like plain generation.
    */
   async chat(messages, providerConfig, options = {}) {
+    return withThinkingRetry((opts) => provider.chatOnce(messages, providerConfig, opts), providerConfig, options);
+  },
+
+  async chatOnce(messages, providerConfig, options = {}) {
     let res;
     try {
       res = await fetch(`${providerConfig.url}/api/chat`, {
@@ -117,6 +181,7 @@ export const provider = {
         body: JSON.stringify({
           model: providerConfig.model,
           messages,
+          ...(options.think !== undefined ? { think: options.think } : {}),
           ...(options.tools?.length ? { tools: options.tools } : {}),
           stream: !!options.onText,
           options: {
@@ -145,8 +210,10 @@ export const provider = {
     const toolCalls = [];
     let usage = null;
     let doneReason = null;
+    let thinkingChars = 0;
     const absorb = (part) => {
       const msg = part.message || {};
+      if (msg.thinking) thinkingChars += msg.thinking.length;
       if (msg.content) {
         content += msg.content;
         options.onText?.(msg.content, content.length);
@@ -186,7 +253,7 @@ export const provider = {
     }
     if (usage) options.onUsage?.(usage);
     if (doneReason === 'length' && !toolCalls.length) {
-      throw new TruncatedOutputError(content, `Ollama output truncated at ${options.maxTokens ?? 16384} tokens — try a larger model or simpler request`);
+      throw truncated(providerConfig.model, options.maxTokens ?? 16384, content, thinkingChars);
     }
     return { content, toolCalls, usage };
   },

@@ -559,7 +559,7 @@ async function callWithMcpTools(route, messages, options = {}, caller = 'generat
   let callsMade = 0;
   try {
     const { raw, usage, calls } = await runMcpToolLoop({
-      chat: (msgs, opts) => ollamaProvider.chat(msgs, cfg, { ...opts, onText: options.onText }),
+      chat: (msgs, opts) => ollamaProvider.chat(msgs, cfg, { ...opts, onText: options.onText, onReset: options.onReset, onEvent: options.onEvent }),
       messages: [messages[0], { role: 'system', content: mcpToolsAddendum(exposed) }, ...messages.slice(1)],
       toolDefs: ollamaToolDefinitions(exposed),
       callTool: async (name, args) => {
@@ -815,7 +815,7 @@ export async function generate(prompt, options = {}) {
 
   const mcpResult = await callWithMcpTools(route, messages, { ...options, exposedTools: exposedMcpTools }, 'generation');
   const { raw, provider: usedProvider, model: usedModel, usage } = mcpResult
-    || await callWithFallback(route.provider, route.model, messages, { onText: options.onText, onReset: options.onReset });
+    || await callWithFallback(route.provider, route.model, messages, { onText: options.onText, onReset: options.onReset, onEvent: options.onEvent });
 
   const code = cleanResponse(raw);
   const capabilities = extractCapabilities(code);
@@ -917,7 +917,7 @@ export async function evolve({ code, instruction = '', errors = [], prompt = '',
   messages.push({ role: 'user', content: request });
   const mcpResult = await callWithMcpTools(route, messages, { ...options, exposedTools: exposedMcpTools }, 'evolve');
   const { raw, provider, model, usage } = mcpResult
-    || await callWithFallback(route.provider, route.model, messages, { onText: options.onText, onReset: options.onReset });
+    || await callWithFallback(route.provider, route.model, messages, { onText: options.onText, onReset: options.onReset, onEvent: options.onEvent });
 
   const newCode = cleanResponse(raw);
   const genTime = Date.now() - start;
